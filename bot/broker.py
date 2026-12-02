@@ -221,6 +221,41 @@ class Broker:
             high_water_mark=max(high_water_mark or 0.0, equity),
         )
 
+    def get_account_flat(self, high_water_mark: float | None = None) -> BrokerAccount:
+        """Fetch account state with FLAT orders (nested=False).
+
+        This makes bracket legs visible as individual sell orders, which is
+        required for accurate risk calculations (see _open_risk in risk.py).
+        """
+        acct: TradeAccount = self._read("account", self._trading.get_account)
+        raw_positions = self._read("positions", self._trading.get_all_positions)
+        raw_orders = self._read(
+            "open orders (flat)",
+            lambda: self._trading.get_orders(self._open_orders_request(nested=False)),
+        )
+
+        positions: dict[str, dict[str, Any]] = {}
+        for p in raw_positions:
+            positions[p.symbol] = {
+                "qty": float(p.qty),
+                "avg_entry_price": float(p.avg_entry_price),
+                "market_value": float(p.market_value),
+                "unrealized_pl": float(p.unrealized_pl),
+            }
+
+        open_orders = [self._order_to_dict(o) for o in raw_orders]
+
+        equity = float(acct.equity)
+        return BrokerAccount(
+            equity=equity,
+            cash=float(acct.cash),
+            buying_power=float(acct.buying_power),
+            positions=positions,
+            open_orders=open_orders,
+            daily_start_equity=float(acct.last_equity),
+            high_water_mark=max(high_water_mark or 0.0, equity),
+        )
+
     # --- clock ---
 
     def get_clock(self) -> BrokerClock:

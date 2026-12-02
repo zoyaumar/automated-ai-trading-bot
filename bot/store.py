@@ -14,7 +14,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
-
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS cycles (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -123,6 +122,15 @@ CREATE TABLE IF NOT EXISTS bot_state (
 _CYCLE_FLAGS = ("market_open", "paused", "drawdown_suspended")
 _ORDER_STATUSES = ("submitted", "filled", "canceled", "expired", "rejected")
 
+# Valid status transitions: current_status -> set of allowed next statuses
+_ORDER_TRANSITIONS = {
+    "submitted": {"filled", "canceled", "expired", "rejected"},
+    "filled": set(),           # terminal
+    "canceled": set(),         # terminal
+    "expired": set(),          # terminal
+    "rejected": set(),         # terminal
+}
+
 
 class Store:
     def __init__(self, db_path: str | Path = "data/bot.db") -> None:
@@ -182,20 +190,40 @@ class Store:
             return cur.lastrowid
 
     def update_cycle(self, cycle_id: int, **flags: bool) -> None:
-        """Mark the cycle finished (sets ended_at) and optionally correct its flags.
+        """Mark the cycle finished (sets ended_at once) and optionally correct its flags.
 
         Accepted flags: market_open, paused, drawdown_suspended.
         """
         unknown = set(flags) - set(_CYCLE_FLAGS)
         if unknown:
             raise ValueError(f"unknown cycle field(s): {', '.join(sorted(unknown))}")
-        assignments = ["ended_at=?"]
-        params: list[Any] = [self.now_iso()]
-        for name, value in flags.items():  # names checked against the whitelist above
-            assignments.append(f"{name}=?")
-            params.append(int(value))
-        params.append(cycle_id)
+
         with self.transaction() as conn:
+            # Only set ended_at if not already set
+            existing = conn.execute(
+                "SELECT ended_at FROM cycles WHERE id=?", (cycle_id,)
+            ).fetchone()
+            if existing and existing["ended_at"] is not None:
+                # Already ended - only update flags if provided
+                if flags:
+                    assignments = []
+                    params = []
+                    for name, value in flags.items():
+                        assignments.append(f"{name}=?")
+                        params.append(int(value))
+                    params.append(cycle_id)
+                    conn.execute(
+                        f"UPDATE cycles SET {', '.join(assignments)} WHERE id=?", params
+                    )
+                return
+
+            # First time ending - set ended_at and any flags
+            assignments = ["ended_at=?"]
+            params = [self.now_iso()]
+            for name, value in flags.items():
+                assignments.append(f"{name}=?")
+                params.append(int(value))
+            params.append(cycle_id)
             conn.execute(
                 f"UPDATE cycles SET {', '.join(assignments)} WHERE id=?", params
             )
@@ -223,6 +251,61 @@ class Store:
                  self.now_iso()),
             )
             return cur.lastrowid
+
+    def prune_prompts_and_responses(self, max_cycles: int = 1000) -> int:
+        """Delete prompts and responses for old cycles beyond max_cycles.
+
+        Keeps the most recent max_cycles cycles with their prompts/responses.
+        Returns number of cycles pruned.
+        """
+        with self.transaction() as conn:
+            # Find cycle IDs to keep (most recent max_cycles)
+            keep = conn.execute(
+                "SELECT id FROM cycles ORDER BY started_at DESC LIMIT ?", (max_cycles,)
+            ).fetchall()
+            keep_ids = {row["id"] for row in keep}
+
+            # Count how many cycles will be pruned
+            pruned = conn.execute(
+                "SELECT COUNT(*) FROM cycles WHERE id NOT IN ({})".format(
+                    ",".join("?" * len(keep_ids)) if keep_ids else "NULL"
+                ), tuple(keep_ids)
+            ).fetchone()[0]
+
+            if pruned == 0:
+                return 0
+
+            # Get prompt IDs to delete
+            prompt_ids = conn.execute(
+                "SELECT id FROM prompts WHERE cycle_id NOT IN ({})".format(
+                    ",".join("?" * len(keep_ids)) if keep_ids else "NULL"
+                ), tuple(keep_ids)
+            ).fetchall()
+            prompt_id_list = [row["id"] for row in prompt_ids]
+
+            if prompt_id_list:
+                # Delete responses for those prompts
+                conn.execute(
+                    "DELETE FROM responses WHERE prompt_id IN ({})".format(
+                        ",".join("?" * len(prompt_id_list))
+                    ), tuple(prompt_id_list)
+                )
+
+            # Delete prompts for old cycles
+            conn.execute(
+                "DELETE FROM prompts WHERE cycle_id NOT IN ({})".format(
+                    ",".join("?" * len(keep_ids)) if keep_ids else "NULL"
+                ), tuple(keep_ids)
+            )
+
+            # Delete cycles beyond max_cycles
+            conn.execute(
+                "DELETE FROM cycles WHERE id NOT IN ({})".format(
+                    ",".join("?" * len(keep_ids)) if keep_ids else "NULL"
+                ), tuple(keep_ids)
+            )
+
+            return pruned
 
     def insert_proposal(self, cycle_id: int, ticker: str, action: str,
                         confidence: float | None, stop_loss_pct: float | None,
@@ -281,25 +364,43 @@ class Store:
     def update_order_status(self, client_order_id: str, status: str,
                             filled_at: str | None = None,
                             stop_live_at: str | None = None) -> bool:
-        """Set an order's status (submitted, filled, canceled, expired, rejected).
+        """Set an order's status with transition validation.
 
-        Returns True if an order with that client_order_id exists.
+        Valid transitions:
+        - submitted -> filled, canceled, expired, rejected
+        - filled, canceled, expired, rejected are terminal (no outgoing transitions)
+
+        Returns True if an order with that client_order_id exists and transition was applied.
+        Returns False if order not found or transition invalid.
         """
         if status not in _ORDER_STATUSES:
             raise ValueError(f"invalid order status: {status!r}")
-        assignments = ["status=?", "status_updated_at=?"]
-        params: list[Any] = [status, self.now_iso()]
-        if filled_at:
-            assignments.append("filled_at=?")
-            params.append(filled_at)
-        if stop_live_at:
-            assignments.append("stop_live_at=?")
-            params.append(stop_live_at)
-        params.append(client_order_id)
+
         with self.transaction() as conn:
+            # Check current status
+            row = conn.execute(
+                "SELECT status FROM orders WHERE client_order_id=?", (client_order_id,)
+            ).fetchone()
+            if row is None:
+                return False
+
+            current = row["status"]
+            allowed = _ORDER_TRANSITIONS.get(current, set())
+            if status not in allowed:
+                # Invalid transition (e.g., filled -> submitted)
+                return False
+
+            assignments = ["status=?", "status_updated_at=?"]
+            params: list[Any] = [status, self.now_iso()]
+            if filled_at:
+                assignments.append("filled_at=?")
+                params.append(filled_at)
+            if stop_live_at:
+                assignments.append("stop_live_at=?")
+                params.append(stop_live_at)
+            params.append(client_order_id)
             cur = conn.execute(
-                f"UPDATE orders SET {', '.join(assignments)} WHERE client_order_id=?",
-                params,
+                f"UPDATE orders SET {', '.join(assignments)} WHERE client_order_id=?", params
             )
             return cur.rowcount > 0
 

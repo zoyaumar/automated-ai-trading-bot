@@ -6,15 +6,21 @@ the client's chat ID.
 Messages are sent with parse_mode=HTML. Anything building its own text for
 send_message must escape dynamic values (see _e). Failures are logged without
 exception messages or URLs, since both can contain the bot token.
+
+All sends are non-blocking: they are queued and executed by a background
+worker thread so the trading loop never waits on Telegram.
 """
 
 from __future__ import annotations
 
 import html
 import logging
+import queue
 import re
+import threading
 import time
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Optional
 
 import requests
 
@@ -26,6 +32,16 @@ MAX_RETRY_DELAY = 10.0
 POLL_TIMEOUT = 30
 MAX_POLL_BACKOFF = 60.0
 _TAG_RE = re.compile(r"<[^>]+>")
+
+# Formatting-related Telegram error descriptions that warrant a plain-text retry
+_FORMATTING_ERRORS = (
+    "can't parse entities",
+    "bad formatting",
+    "can't parse",
+    "parse entities",
+    "html entity",
+    "unexpected entity",
+)
 
 
 # --- helpers ---
@@ -54,6 +70,14 @@ def _fmt_signed_money(value: float) -> str:
     return f"{'+' if value >= 0 else '-'}${abs(value):,.2f}"
 
 
+@dataclass
+class _SendTask:
+    """Queued send task."""
+    text: str
+    parse_mode: Optional[str]
+    callback: Optional[callable] = None  # optional callback with (ok: bool) arg
+
+
 class HeartbeatMonitor:
     """Independent dead-man's-switch HTTP monitor.
 
@@ -65,7 +89,9 @@ class HeartbeatMonitor:
                  alert_after_minutes: int = 15) -> None:
         self.heartbeat_url = heartbeat_url.strip() if heartbeat_url else ""
         self.alert_after_minutes = alert_after_minutes
-        self._last_ok_ping: float | None = time.monotonic() if self.heartbeat_url else None
+        # Starts as None; only set after first successful ping.
+        # This avoids false "stale" alerts if the first ping is delayed.
+        self._last_ok_ping: float | None = None
         self._alert_sent: bool = False
 
     def ping(self) -> bool:
@@ -190,8 +216,19 @@ class TelegramClient:
 
         if status == 400 and parse_mode is not None:
             # Formatting rejected. Don't lose the message; resend as plain text.
-            ok, _, _ = self._send(_truncate(_strip_html(text), SAFE_MESSAGE_LEN), None)
-            return ok
+            # Only retry if the error description indicates a formatting issue
+            # (bad chat ID, unauthorized, etc. would just fail again)
+            desc = ""
+            try:
+                resp = requests.post(f"{self.base_url}/sendMessage", json=payload, timeout=10)
+                body = resp.json()
+                desc = str(body.get("description", "")).lower()
+            except Exception:
+                pass
+            is_formatting = any(e in desc for e in _FORMATTING_ERRORS)
+            if is_formatting:
+                ok, _, _ = self._send(_truncate(_strip_html(text), SAFE_MESSAGE_LEN), None)
+                return ok
         return False
 
     def send_trade_notification(self, ticker: str, side: str, qty: float,

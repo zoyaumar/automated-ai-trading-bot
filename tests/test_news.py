@@ -169,10 +169,11 @@ def test_get_earnings_handles_malformed_entries() -> None:
     """get_earnings skips malformed calendar entries per symbol."""
     client = NewsClient(api_key="fake", earnings_filter_enabled=True)
     # Mock _next_earnings_date directly since earnings_calendar is called per symbol
+    # Now returns (date, timing) tuple
     client._next_earnings_date = MagicMock(side_effect=[
-        date.today() + timedelta(days=1),  # AAPL
-        None,  # MSFT - missing date
-        None,  # NVDA - invalid date
+        (date.today() + timedelta(days=1), None),  # AAPL
+        (None, None),  # MSFT - missing date
+        (None, None),  # NVDA - invalid date
     ])
     r = client.get_earnings_within_days(["AAPL", "MSFT", "NVDA"], days=5)
     assert r["AAPL"] == 1

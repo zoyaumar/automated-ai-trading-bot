@@ -663,6 +663,76 @@ def test_store_update_order_status_returns_false_for_unknown(tmp_path: Path) -> 
     s.close()
 
 
+def test_store_update_order_status_invalid_transition(tmp_path: Path) -> None:
+    """Cannot transition from filled back to submitted."""
+    s = Store(str(tmp_path / "t.db"))
+    cid = s.insert_cycle("paper", "abc123", True, False, False)
+    s.insert_order(cid, "AAPL", "BUY", "limit", 10, 150.0, 140.0, 165.0, "coid-1", "submitted")
+    # First transition: submitted -> filled (valid)
+    assert s.update_order_status("coid-1", "filled") is True
+    # Second transition: filled -> submitted (INVALID - should return False)
+    assert s.update_order_status("coid-1", "submitted") is False
+    s.close()
+
+
+def test_store_update_order_status_terminal_states(tmp_path: Path) -> None:
+    """Once in terminal state (filled, canceled, expired, rejected), no further transitions allowed."""
+    s = Store(str(tmp_path / "t.db"))
+    cid = s.insert_cycle("paper", "abc123", True, False, False)
+    s.insert_order(cid, "AAPL", "BUY", "limit", 10, 150.0, 140.0, 165.0, "coid-1", "submitted")
+    s.update_order_status("coid-1", "filled")
+    # All transitions from filled should fail
+    assert s.update_order_status("coid-1", "canceled") is False
+    assert s.update_order_status("coid-1", "expired") is False
+    assert s.update_order_status("coid-1", "rejected") is False
+    assert s.update_order_status("coid-1", "submitted") is False
+    s.close()
+
+
+def test_store_update_cycle_does_not_overwrite_ended_at(tmp_path: Path) -> None:
+    """Calling update_cycle twice should not overwrite the first ended_at timestamp."""
+    s = Store(str(tmp_path / "t.db"))
+    cid = s.insert_cycle("paper", "abc123", True, False, False)
+    # First call - sets ended_at
+    s.update_cycle(cid, paused=True)
+    # Get the first ended_at
+    first_ended = s._conn.execute("SELECT ended_at FROM cycles WHERE id=?", (cid,)).fetchone()["ended_at"]
+    # Wait a moment
+    import time; time.sleep(0.01)
+    # Second call - should NOT overwrite ended_at
+    s.update_cycle(cid, drawdown_suspended=True)
+    second_ended = s._conn.execute("SELECT ended_at FROM cycles WHERE id=?", (cid,)).fetchone()["ended_at"]
+    # ended_at should be the same
+    assert first_ended == second_ended
+    # But flags should be updated
+    row = s._conn.execute("SELECT paused, drawdown_suspended FROM cycles WHERE id=?", (cid,)).fetchone()
+    assert row["paused"] == 1
+    assert row["drawdown_suspended"] == 1
+    s.close()
+
+
+def test_store_prune_prompts_and_responses(tmp_path: Path) -> None:
+    """Pruning keeps only the most recent cycles."""
+    s = Store(str(tmp_path / "t.db"))
+    # Create 10 cycles
+    cids = []
+    for i in range(10):
+        cid = s.insert_cycle("paper", f"hash{i}", True, False, False)
+        s.insert_prompt(cid, "provider", "model", f"prompt {i}")
+        s.insert_response(1, f"response {i}", 10, 20, 0.001)
+        cids.append(cid)
+    # Prune to keep 3
+    pruned = s.prune_prompts_and_responses(max_cycles=3)
+    assert pruned == 7
+    # Check remaining cycles
+    remaining = s._conn.execute("SELECT COUNT(*) FROM cycles").fetchone()[0]
+    assert remaining == 3
+    # Check the remaining are the last 3
+    remaining_ids = [row["id"] for row in s._conn.execute("SELECT id FROM cycles ORDER BY id").fetchall()]
+    assert remaining_ids == cids[-3:]
+    s.close()
+
+
 def test_store_paused_flag_persists(tmp_path: Path) -> None:
     db = tmp_path / "flag.db"
     s = Store(str(db))

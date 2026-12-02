@@ -1,6 +1,6 @@
 """Tests for prompt parsing and validation."""
 
-from bot.prompt import parse_proposals, strip_code_fences, extract_json, build_prompt
+from bot.prompt import parse_proposals, extract_json, build_prompt
 
 
 def test_parse_valid_list() -> None:
@@ -29,11 +29,6 @@ def test_parse_missing_fields_skipped() -> None:
     result = parse_proposals(raw)
     assert len(result.proposals) == 1
     assert result.proposals[0].ticker == "AAPL"
-
-
-def test_strip_code_fences() -> None:
-    assert strip_code_fences("```json\n{}\n```") == "{}"
-    assert strip_code_fences("just text") == "just text"
 
 
 def test_build_prompt() -> None:

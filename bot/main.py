@@ -191,12 +191,14 @@ class TradingBot:
             self.high_water_mark = acct.high_water_mark
             self.store.set_state("high_water_mark", repr(self.high_water_mark))
         self.daily_start_equity = acct.daily_start_equity  # Alpaca's last_equity
+        # Get flat orders for risk checks (bracket legs visible as individual orders)
+        flat_acct = self.broker.get_account_flat(high_water_mark=self.high_water_mark)
         return AccountSnapshot(
             equity=acct.equity,
             cash=acct.cash,
             buying_power=acct.buying_power,
             positions=acct.positions,
-            open_orders=acct.open_orders,
+            open_orders=flat_acct.open_orders,  # flat orders for risk checks
             daily_start_equity=acct.daily_start_equity,
             high_water_mark=self.high_water_mark,
         )
@@ -206,6 +208,8 @@ class TradingBot:
         the firewall rejects the BUY. Missing ATR is NaN, which also rejects."""
         quote = self.ws.get_quote(symbol)
         price = float(quote["ask_price"]) if quote else 0.0
+        bid = float(quote["bid_price"]) if quote else None
+        ask = float(quote["ask_price"]) if quote else None
         return MarketSnapshot(
             price=price,
             atr=ind.get("atr", float("nan")),
@@ -216,6 +220,9 @@ class TradingBot:
             market_open=clock.is_open,
             minutes_since_open=clock.minutes_since_open,
             minutes_to_close=clock.minutes_to_close,
+            bid_price=bid,
+            ask_price=ask,
+            last_close=ind.get("last_close"),
         )
 
     # --- protection ---
@@ -424,11 +431,14 @@ class TradingBot:
     def _execute_buy(self, cycle_id: int, ticker: str, decision) -> bool:
         # Deterministic: a retry of the same cycle/ticker can't create a duplicate.
         client_order_id = f"{self.cfg['mode']}-c{cycle_id}-{ticker}-buy"
+        # Apply entry limit buffer (small % above the ask so the limit order is more likely to fill)
+        entry_buffer_pct = self.cfg.get("execution", {}).get("entry_limit_buffer_pct", 0.0)
+        buffered_entry = decision.entry * (1 + entry_buffer_pct / 100.0)
         try:
             order = self.broker.submit_bracket_order(
                 symbol=ticker,
                 qty=decision.shares,
-                entry_price=decision.entry,
+                entry_price=buffered_entry,
                 stop_price=decision.stop,
                 target_price=decision.target,
                 client_order_id=client_order_id,

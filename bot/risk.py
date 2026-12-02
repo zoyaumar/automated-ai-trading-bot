@@ -47,6 +47,10 @@ class MarketSnapshot:
     minutes_to_close: int | None
     # False when the earnings lookup failed / the symbol was missing from the result.
     earnings_known: bool = True
+    # For stale price check
+    bid_price: float | None = None
+    ask_price: float | None = None
+    last_close: float | None = None
 
 
 @dataclass
@@ -127,6 +131,11 @@ def _open_risk(account: AccountSnapshot, pending: list[dict[str, Any]]) -> float
     Held: qty * (avg_entry - stop), using the lowest stop first (worst case).
     Quantity with no stop counts at full cost basis. Pending: qty * (limit - stop),
     or full notional if its bracket stop isn't visible.
+
+    Note: This function expects account.open_orders to be FLAT (nested=False) so
+    that bracket legs are visible as individual sell orders. If nested orders are
+    provided, only the parent entry orders are visible and their legs are nested,
+    which can hide held stops and overstate risk.
     """
     sell_stops: dict[str, list[tuple[float, float]]] = {}
     for o in account.open_orders:
@@ -233,13 +242,17 @@ def check_stop_and_target_bounds(proposal: Proposal, entry_price: float, atr: fl
 
 def size_position(proposal: Proposal, equity: float, atr: float, entry_price: float,
                   max_risk_per_trade_pct: float, max_position_pct: float,
-                  reasons: list[str] | None = None) -> tuple[bool, int | None, float | None,
+                  reasons: list[str] | None = None,
+                  scale_by_confidence: bool = True) -> tuple[bool, int | None, float | None,
                                                              float | None, float | None,
                                                              list[str] | None]:
     """shares = floor((equity * risk_pct) / (entry - stop)), capped at max_position_pct.
 
     Levels are rounded the way the broker will round them first, and risk is sized
     from the rounded stop distance.
+
+    If scale_by_confidence is True and proposal.confidence is set, the position
+    size is multiplied by the confidence (so 0.5 confidence = half size).
     """
     if proposal.action != "BUY":
         return True, None, None, None, None, reasons
@@ -262,6 +275,10 @@ def size_position(proposal: Proposal, equity: float, atr: float, entry_price: fl
     risk_shares = math.floor((equity * (max_risk_per_trade_pct / 100)) / risk_per_share)
     position_cap_shares = math.floor(equity * (max_position_pct / 100) / entry)
     shares = min(risk_shares, position_cap_shares)
+
+    # Scale by confidence if enabled and available
+    if scale_by_confidence and proposal.confidence is not None:
+        shares = math.floor(shares * proposal.confidence)
 
     if shares <= 0:
         return False, None, None, None, None, _reasons_list(reasons, "computed shares <= 0")
@@ -345,6 +362,8 @@ def check_timing_and_data(market_snapshot: MarketSnapshot,
                           skip_first_minutes: int, skip_last_minutes: int,
                           max_data_age_seconds: int, earnings_within_days: int,
                           earnings_filter_enabled: bool,
+                          max_spread_pct: float = 1.0,
+                          max_price_deviation_pct: float = 2.0,
                           reasons: list[str] | None = None) -> tuple[bool, list[str] | None]:
     m = market_snapshot
     if not m.market_open:
@@ -372,6 +391,20 @@ def check_timing_and_data(market_snapshot: MarketSnapshot,
         return False, _reasons_list(
             reasons, f"data stale: {m.quote_age_seconds:.0f}s > {max_data_age_seconds}s max"
         )
+
+    # Stale price check: spread should be reasonable, and live ask should be close to last close.
+    if m.bid_price is not None and m.ask_price is not None and m.ask_price > 0:
+        spread_pct = (m.ask_price - m.bid_price) / m.ask_price * 100
+        if spread_pct > max_spread_pct:
+            return False, _reasons_list(
+                reasons, f"spread {spread_pct:.2f}% > max {max_spread_pct}%"
+            )
+    if m.last_close is not None and m.ask_price is not None and m.last_close > 0:
+        deviation_pct = abs(m.ask_price - m.last_close) / m.last_close * 100
+        if deviation_pct > max_price_deviation_pct:
+            return False, _reasons_list(
+                reasons, f"price {m.ask_price:.2f} deviates {deviation_pct:.2f}% from last close {m.last_close:.2f} > max {max_price_deviation_pct}%"
+            )
 
     if earnings_filter_enabled:
         if not m.earnings_known:
@@ -424,7 +457,8 @@ def validate(proposal: Proposal, account: AccountSnapshot, market: MarketSnapsho
         return Decision(approved=False, reasons=reasons)
 
     if proposal.action == "CLOSE":
-        pos = account.positions.get(proposal.ticker)
+        ticker = proposal.ticker.strip().upper()
+        pos = account.positions.get(ticker)
         if pos is None or _num(pos.get("qty")) <= 0:
             return Decision(approved=False, reasons=["no existing long to close"])
         return Decision(approved=True, reasons=["close approved"])
@@ -432,6 +466,14 @@ def validate(proposal: Proposal, account: AccountSnapshot, market: MarketSnapsho
         return Decision(approved=True, reasons=["hold"])
 
     # --- BUY from here on ---
+
+    # Gate by minimum confidence
+    min_confidence = risk_cfg.get("min_confidence", 0.5)
+    if proposal.confidence is not None and proposal.confidence < min_confidence:
+        return Decision(
+            approved=False,
+            reasons=[f"confidence {proposal.confidence:.2f} < minimum {min_confidence:.2f}"]
+        )
 
     ok, reasons = check_account_sane(account, reasons)
     if not ok:
@@ -453,6 +495,8 @@ def validate(proposal: Proposal, account: AccountSnapshot, market: MarketSnapsho
         timing_cfg.get("max_data_age_seconds", 120),
         timing_cfg.get("earnings_skip_trading_days", 1),
         news_cfg.get("earnings_filter_enabled", True),
+        timing_cfg.get("max_spread_pct", 1.0),
+        timing_cfg.get("max_price_deviation_pct", 2.0),
         reasons,
     )
     if not ok:
@@ -476,6 +520,7 @@ def validate(proposal: Proposal, account: AccountSnapshot, market: MarketSnapsho
         risk_cfg.get("max_risk_per_trade_pct", 2),
         risk_cfg.get("max_position_pct", 15),
         reasons,
+        scale_by_confidence=risk_cfg.get("scale_by_confidence", True),
     )
     if not ok_sizing or shares is None or entry is None or stop is None:
         return Decision(approved=False, reasons=reasons or ["sizing failed"])

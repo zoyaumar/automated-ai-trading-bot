@@ -45,7 +45,14 @@ def _is_finite(v: Any) -> bool:
 
 
 class DataClient:
-    """Fetches daily bars and computes indicators. WebSocket managed separately."""
+    """Fetches daily bars and computes indicators. WebSocket managed separately.
+
+    Note: Alpaca IEX feed is used by default. IEX data is IEX's own book,
+    not the consolidated tape (NBBO). Daily highs/lows can differ slightly from
+    consolidated data, so ATR and stop distances may be a bit off from charting
+    platforms. Quotes are IEX's own book, so spreads can look wide on thin names.
+    Use a paid consolidated feed (SIP) if you need exact NBBO highs/lows.
+    """
 
     def __init__(
         self, api_key: str, api_secret: str, feed: DataFeed = DataFeed.IEX
@@ -174,6 +181,11 @@ class WebSocketStream:
 
     Note: IEX quotes are IEX's own book, not the NBBO. Spreads can look wide or
     stale on thin names.
+
+    Quote age (quote_age_seconds) is measured from when your machine RECEIVED
+    the quote, not the exchange timestamp. A delayed feed would still look fresh.
+    For exchange-timestamped freshness, use a SIP feed and inspect the quote's
+    timestamp field.
     """
 
     def __init__(
@@ -253,6 +265,9 @@ class FredClient:
 
     FRED API is free (120 requests/minute). VIX (series id: VIXCLS) is updated
     daily with a lag, so results are cached for a few hours.
+
+    Negative caching: failed fetches are cached for negative_cache_ttl_seconds
+    to avoid hammering the API during an outage when no cached value exists.
     """
 
     def __init__(
@@ -260,12 +275,15 @@ class FredClient:
         api_key: str | None = None,
         cache_ttl_seconds: float = 3 * 3600,
         max_age_days: int = 5,
+        negative_cache_ttl_seconds: float = 60.0,
     ) -> None:
         self.api_key = api_key or os.environ.get("FRED_API_KEY", "")
         self.base_url = "https://api.stlouisfed.org/fred/series/observations"
         self.cache_ttl_seconds = cache_ttl_seconds
         self.max_age_days = max_age_days
+        self.negative_cache_ttl_seconds = negative_cache_ttl_seconds
         self._cache: tuple[float, VixObservation] | None = None  # (monotonic time, obs)
+        self._negative_cache: float | None = None  # monotonic time of last failed fetch
 
     def _fetch_vix(self) -> VixObservation | None:
         params = {
@@ -320,12 +338,20 @@ class FredClient:
         if cached is not None and now - cached[0] < self.cache_ttl_seconds:
             obs: VixObservation | None = cached[1]
         else:
-            obs = self._fetch_vix()
-            if obs is not None:
-                self._cache = (now, obs)
-            elif cached is not None:
-                obs = cached[1]  # fetch failed; fall back to last good value
-                logger.warning("Using cached VIX from %s after fetch failure", obs["date"])
+            # Check negative cache before attempting a fetch
+            if self._negative_cache is not None and now - self._negative_cache < self.negative_cache_ttl_seconds:
+                logger.debug("FRED VIX negative cache hit; skipping fetch")
+                obs = cached[1] if cached is not None else None
+            else:
+                obs = self._fetch_vix()
+                if obs is not None:
+                    self._cache = (now, obs)
+                    self._negative_cache = None  # clear negative cache on success
+                else:
+                    self._negative_cache = now  # cache the failure
+                    if cached is not None:
+                        obs = cached[1]  # fetch failed; fall back to last good value
+                        logger.warning("Using cached VIX from %s after fetch failure", obs["date"])
 
         if obs is None:
             return None

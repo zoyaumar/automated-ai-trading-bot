@@ -87,18 +87,10 @@ _JSON_FENCE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECAS
 _DECODER = json.JSONDecoder()
 
 
-def strip_code_fences(text: str) -> str:
-    """Remove markdown code fences, return inner content if found."""
-    m = _JSON_FENCE.search(text)
-    if m:
-        return m.group(1).strip()
-    return text.strip()
-
-
 def _looks_like_proposals(value: Any) -> bool:
     if isinstance(value, dict):
-        return isinstance(value.get("proposals"), list)
-    return isinstance(value, list) and all(isinstance(i, dict) for i in value)
+        return isinstance(value.get("proposals"), list) and len(value["proposals"]) > 0
+    return isinstance(value, list) and len(value) > 0 and all(isinstance(i, dict) for i in value)
 
 
 def _find_payload(text: str) -> tuple[str, Any] | None:
@@ -228,9 +220,9 @@ def build_prompt(system_prompt: str, market_block: str, holdings_block: str,
     atr_mult = float(risk.get("min_stop_atr_multiple", 1.5))
     rr = float(risk.get("min_reward_to_risk", 1.5))
     limits = (
-        f"Stop must be at least {atr_mult:g} x ATR% (given for each symbol) and at most "
-        f"{max_stop:g}. Target must be at least {rr:g} x the stop and at most "
-        f"{MAX_TARGET_PCT:g}. Proposals outside these limits are rejected automatically; "
+        f"Stop must be at least {atr_mult:g} x ATR% (given for each symbol in MARKET DATA) and at most "
+        f"{max_stop:g}%. Target must be at least {rr:g} x the stop and at most "
+        f"{MAX_TARGET_PCT:g}%. Proposals outside these limits are rejected automatically; "
         f"if no valid stop fits, use HOLD."
     )
 
@@ -263,8 +255,9 @@ def build_prompt(system_prompt: str, market_block: str, holdings_block: str,
         '"reasoning": "one or two short sentences"}.',
         "BUY requires confidence, stop_loss_pct and take_profit_pct. "
         "For CLOSE and HOLD set stop_loss_pct and take_profit_pct to null.",
-        f"stop_loss_pct and take_profit_pct are percentages of the entry price as plain "
-        f"numbers (2.5 means 2.5%). {limits}",
+        "stop_loss_pct and take_profit_pct are percentages of the entry price "
+        "as plain numbers (2.5 means 2.5%, 0.02 means 0.02%). "
+        "Do NOT use fractions (0.02 != 2%). " + limits,
         (
             "Only propose CLOSE for symbols listed under CURRENT HOLDINGS."
             if has_holdings
