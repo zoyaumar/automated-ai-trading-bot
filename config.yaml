@@ -1,7 +1,13 @@
 mode: paper            # paper | live
 cycle_minutes: 30
 safety_check_minutes: 5
-watchlist: [AAPL, MSFT, NVDA, AMZN, SPY, QQQ]    # will add more later
+watchlist:
+  - AAPL
+  - MSFT
+  - NVDA
+  - AMZN
+  - SPY
+  - QQQ
 
 risk:
   max_risk_per_trade_pct: 2
@@ -14,19 +20,24 @@ risk:
   min_stop_atr_multiple: 1.5
   max_stop_pct: 8
   min_reward_to_risk: 1.5
+  min_confidence: 0.5
+  scale_by_confidence: true
 
 timing:
   skip_first_minutes: 15
   skip_last_minutes: 30
   max_data_age_seconds: 120
+  earnings_skip_trading_days: 1
   cancel_unfilled_entry_minutes: 10
+  max_spread_pct: 1.0
+  max_price_deviation_pct: 2.0
 
 news:
   headlines_enabled: true
   earnings_filter_enabled: true
 
 llm:
-  providers:         # tried in order, next one on error/rate limit/bad JSON
+  providers:
     - name: nvidia-integrate
       provider: openai_compat
       base_url: https://integrate.api.nvidia.com/v1
@@ -38,7 +49,7 @@ llm:
       model: openai/gpt-oss-120b
       api_key_env: GROQ_API_KEY
   timeout_seconds: 60
-  max_calls_per_day: 50
+  max_calls_per_day: 100
   monthly_budget_usd: 0
   input_cost_per_mtok: 0
   output_cost_per_mtok: 0

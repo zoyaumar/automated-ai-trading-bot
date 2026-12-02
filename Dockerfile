@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.11-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -17,7 +17,6 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY bot/ ./bot/
 COPY scripts/ ./scripts/
 COPY config.yaml ./
-COPY .env.example ./
 
 # Non-root user for security
 RUN useradd --create-home --shell /bin/bash botuser && \

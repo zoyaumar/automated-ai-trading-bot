@@ -1,0 +1,23 @@
+app = "trading-bot"
+primary_region = "iad"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  PYTHONUNBUFFERED = "1"
+
+[processes]
+  bot = "python -m bot.main"
+
+[mounts]
+  source = "bot_data"
+  destination = "/data"
+
+[vm]
+  size = "shared-cpu-1x"
+  memory = "256mb"
+  cpus = 1
+
+[experimental]
+  auto_rollback = true
