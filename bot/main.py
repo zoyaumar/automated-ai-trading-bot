@@ -9,12 +9,15 @@ queued and handled on the main thread, so SQLite is only used from one thread.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import queue
 import signal
 import threading
 import time
+from datetime import datetime, time as dtime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 try:
     from dotenv import load_dotenv
@@ -22,9 +25,11 @@ try:
 except ImportError:
     pass
 
+from alpaca.trading.enums import TimeInForce
+
 from .config import Settings
-from .broker import Broker
-from .data import DataClient, WebSocketStream
+from .broker import Broker, _round_price
+from .data import DataClient, FredClient, WebSocketStream
 from .news import NewsClient
 from .prompt import build_prompt, parse_proposals
 from .risk import Proposal, AccountSnapshot, MarketSnapshot, validate
@@ -33,6 +38,7 @@ from .llm import get_llm
 from .notify import TelegramClient, HeartbeatMonitor, _e
 
 logger = logging.getLogger(__name__)
+ET = ZoneInfo("America/New_York")
 
 # Closes first, so freed slots and cash are visible to the BUYs that follow.
 _ACTION_ORDER = {"CLOSE": 0, "HOLD": 1, "BUY": 2}
@@ -83,19 +89,35 @@ class TradingBot:
         self.ws = WebSocketStream(key, secret, self.cfg["watchlist"])
 
         llm_cfg = self.cfg["llm"]
-        provider = llm_cfg["providers"][0]
-        self.llm = get_llm(
-            provider["provider"],
-            base_url=provider["base_url"],
-            model=provider["model"],
-            api_key_env=provider["api_key_env"],
-            timeout_seconds=llm_cfg.get("timeout_seconds", 60),
-            max_calls_per_day=llm_cfg.get("max_calls_per_day"),
-            input_cost_per_mtok=llm_cfg.get("input_cost_per_mtok", 0.0),
-            output_cost_per_mtok=llm_cfg.get("output_cost_per_mtok", 0.0),
-            monthly_budget_usd=llm_cfg.get("monthly_budget_usd", 0.0),
-        )
+        self.llms: list[tuple[dict, object]] = []
+        last_llm_err: Exception | None = None
+        for provider in llm_cfg["providers"]:
+            try:
+                client = get_llm(
+                    provider["provider"],
+                    base_url=provider["base_url"],
+                    model=provider["model"],
+                    api_key_env=provider["api_key_env"],
+                    timeout_seconds=llm_cfg.get("timeout_seconds", 60),
+                    max_calls_per_day=llm_cfg.get("max_calls_per_day"),
+                    input_cost_per_mtok=llm_cfg.get("input_cost_per_mtok", 0.0),
+                    output_cost_per_mtok=llm_cfg.get("output_cost_per_mtok", 0.0),
+                    monthly_budget_usd=llm_cfg.get("monthly_budget_usd", 0.0),
+                )
+                self.llms.append((provider, client))
+            except Exception as exc:
+                last_llm_err = exc
+                logger.warning(
+                    "LLM provider %s (%s) unavailable: %s",
+                    provider["name"],
+                    provider["model"],
+                    exc,
+                )
+        if not self.llms:
+            raise RuntimeError(f"No LLM providers could be initialized: {last_llm_err}")
+        self.llm = self.llms[0][1]
 
+        self.fred = FredClient()
         news_cfg = self.cfg["news"]
         self.news = NewsClient(
             api_key=os.environ.get("FINNHUB_API_KEY", ""),
@@ -136,6 +158,38 @@ class TradingBot:
     def _set_paused(self, value: bool) -> None:
         self.paused = value
         self.store.set_state("paused", "1" if value else "0")
+
+    def _set_drawdown_suspended(self, value: bool) -> None:
+        self.drawdown_suspended = value
+        self.store.set_state("drawdown_suspended", "1" if value else "0")
+
+    def _load_known_positions(self) -> dict[str, float] | None:
+        raw = self.store.get_state("known_positions")
+        if raw is None:
+            return None
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return {str(k).upper(): float(v) for k, v in data.items()}
+        except (ValueError, TypeError):
+            logger.warning("Corrupt known_positions in bot_state; re-seeding from broker")
+        return None
+
+    def _save_known_positions(self, positions: dict[str, float]) -> None:
+        clean = {str(k).upper(): float(v) for k, v in positions.items() if float(v) > 0}
+        self.store.set_state("known_positions", json.dumps(clean, sort_keys=True))
+
+    def _ensure_high_water_mark(self) -> None:
+        """Rebuild HWM from Alpaca portfolio history if missing (e.g., DB deleted)."""
+        if self.high_water_mark > 0:
+            return
+        hist_peak = self.broker.get_peak_equity_from_history()
+        acct = self.broker.get_account()
+        peak = max(hist_peak or 0.0, acct.equity)
+        if peak > 0:
+            self.high_water_mark = peak
+            self.store.set_state("high_water_mark", repr(self.high_water_mark))
+            logger.info("Initialized high_water_mark=%.2f (history_peak=%s)", peak, hist_peak)
 
     def _send_alert(self, kind: str, message: str) -> bool:
         """Audit alert into SQLite store and dispatch to Telegram."""
@@ -186,6 +240,7 @@ class TradingBot:
     # --- snapshots ---
 
     def _account_snapshot(self) -> AccountSnapshot:
+        self._ensure_high_water_mark()
         acct = self.broker.get_account(high_water_mark=self.high_water_mark)
         if acct.high_water_mark > self.high_water_mark:
             self.high_water_mark = acct.high_water_mark
@@ -225,22 +280,134 @@ class TradingBot:
             last_close=ind.get("last_close"),
         )
 
-    # --- protection ---
+    # --- protection & reconciliation ---
 
-    def _protection_check(self) -> bool:
-        rec = self.broker.reconcile()
-        unprotected = rec["unprotected_positions"]
-        if unprotected:
+    def _reconcile_external_activity(self, rec: dict) -> bool:
+        """Detect unexpected positions or open entry orders placed outside the bot."""
+        broker_positions: dict[str, float] = rec.get("positions", {})
+        known = self._load_known_positions()
+        active_symbols = self.store.get_bot_active_symbols()
+        tracked_coids = self.store.get_tracked_client_order_ids()
+
+        if known is None:
+            # Fresh DB (or DB deleted & restarted): adopt current broker positions.
+            self._save_known_positions(broker_positions)
+            bot_prefix = f"{self.cfg['mode']}-c"
+            external_buys = [
+                o for o in rec.get("open_orders", [])
+                if str(o.get("side", "")).lower() == "buy"
+                and not str(o.get("client_order_id") or "").startswith(bot_prefix)
+            ]
+            if external_buys:
+                syms = ", ".join(sorted({str(o.get("symbol")) for o in external_buys}))
+                self._send_alert(
+                    "Reconciliation Mismatch",
+                    f"External open BUY order(s) found on Alpaca: {syms}",
+                )
+                return False
+            return True
+
+        unexpected_pos = sorted(
+            s for s, q in broker_positions.items()
+            if q > 0 and s.upper() not in known and s.upper() not in active_symbols
+        )
+        external_buys = [
+            o for o in rec.get("open_orders", [])
+            if str(o.get("side", "")).lower() == "buy"
+            and (o.get("client_order_id") not in tracked_coids)
+        ]
+
+        if unexpected_pos or external_buys:
+            parts = []
+            if unexpected_pos:
+                parts.append(f"unexpected position(s): {', '.join(unexpected_pos)}")
+            if external_buys:
+                syms = ", ".join(sorted({str(o.get("symbol")) for o in external_buys}))
+                parts.append(f"external open BUY(s): {syms}")
+            self._send_alert("Reconciliation Mismatch", "; ".join(parts))
+            return False
+
+        # Sync known_positions to broker truth (e.g., if a stop/target filled at broker).
+        if broker_positions != known:
+            self._save_known_positions(broker_positions)
+        return True
+
+    def _recover_unprotected_positions(self, rec: dict) -> bool:
+        """Re-submit missing stops from DB records; close position if recovery fails."""
+        unprotected = list(rec.get("unprotected_positions") or [])
+        if not unprotected:
+            return True
+
+        recovered: list[str] = []
+        closed_emergency: list[str] = []
+        for sym in unprotected:
+            qty = float(rec.get("positions", {}).get(sym, 0.0))
+            stop_price = self.store.get_latest_stop_for_symbol(sym)
+            if stop_price is not None and qty > 0:
+                coid = f"{self.cfg['mode']}-rec-{int(time.time())}-{sym}-stop"
+                try:
+                    self.broker.submit_stop_order(
+                        symbol=sym, qty=qty, stop_price=stop_price, client_order_id=coid,
+                    )
+                    recovered.append(sym)
+                    continue
+                except Exception as exc:
+                    logger.exception("Failed to re-submit stop for %s: %s", sym, exc)
+
+            # Fail closed: close unprotected position if we can't protect it.
+            try:
+                self.broker.close_position(sym)
+                closed_emergency.append(sym)
+            except Exception as exc:
+                logger.exception("Emergency close failed for %s: %s", sym, exc)
+                self._send_alert(
+                    "Emergency Close Failed",
+                    f"{sym}: unprotected and close failed ({type(exc).__name__})",
+                )
+
+        if recovered:
+            recheck = self.broker.reconcile()
+            still_bad = set(recheck.get("unprotected_positions") or [])
+            ok_recovered = [s for s in recovered if s not in still_bad]
+            if ok_recovered:
+                self._send_alert(
+                    "Stop Re-submitted",
+                    f"Re-submitted protective stop(s) for: {', '.join(ok_recovered)}",
+                )
+            for sym in sorted(still_bad):
+                try:
+                    self.broker.close_position(sym)
+                    closed_emergency.append(sym)
+                except Exception as exc:
+                    logger.exception("Emergency close after verify failed for %s: %s", sym, exc)
+
+        if closed_emergency:
             self._send_alert(
                 "Missing Stop",
-                f"No live stop covering full size: {', '.join(unprotected)}",
+                f"Closed unprotected position(s) (could not restore stop): {', '.join(sorted(set(closed_emergency)))}",
+            )
+            return False
+
+        # Re-verify full coverage before returning True.
+        final_rec = self.broker.reconcile()
+        if final_rec.get("unprotected_positions"):
+            self._send_alert(
+                "Missing Stop",
+                f"No live stop covering full size: {', '.join(final_rec['unprotected_positions'])}",
             )
             return False
         return True
 
+    def _protection_check(self) -> bool:
+        rec = self.broker.reconcile()
+        if not self._reconcile_external_activity(rec):
+            return False
+        return self._recover_unprotected_positions(rec)
+
     def _startup_protection(self) -> None:
-        """Run the protection check before entering the main loop."""
+        """Rebuild HWM if needed and run reconciliation + protection check before the loop."""
         try:
+            self._ensure_high_water_mark()
             ok = self._protection_check()
         except Exception:
             logger.exception("Startup protection check failed")
@@ -252,11 +419,283 @@ class TradingBot:
                 "Protection check failed at startup. Bot paused; fix it, then send /resume.",
             )
 
+    # --- order sync, stale entry cancel, drawdown latch, daily summary ---
+
+    def _sync_orders(self) -> None:
+        """Sync submitted orders with Alpaca to record fills, stop-live time, and cancellations."""
+        submitted = self.store.get_orders_by_status("submitted")
+        if not submitted:
+            return
+
+        flat_stops: set[str] | None = None
+        for row in submitted:
+            coid = row.get("client_order_id")
+            if not coid:
+                continue
+            try:
+                order = self.broker.get_order_by_client_id(str(coid))
+            except Exception:
+                continue
+
+            raw_status = getattr(order, "status", None)
+            status = str(getattr(raw_status, "value", raw_status) or "").lower()
+            if status == "filled":
+                filled_at_obj = getattr(order, "filled_at", None)
+                filled_at = (
+                    filled_at_obj.isoformat()
+                    if hasattr(filled_at_obj, "isoformat")
+                    else (str(filled_at_obj) if filled_at_obj else self.store.now_iso())
+                )
+                filled_qty = float(getattr(order, "filled_qty", None) or row.get("qty") or 0.0)
+                filled_price = float(
+                    getattr(order, "filled_avg_price", None) or row.get("limit_price") or 0.0
+                )
+
+                stop_live_at: str | None = None
+                legs = getattr(order, "legs", None) or []
+                for leg in legs:
+                    leg_stop = getattr(leg, "stop_price", None)
+                    leg_status = str(
+                        getattr(getattr(leg, "status", None), "value", getattr(leg, "status", ""))
+                    ).lower()
+                    if leg_stop is not None and leg_status not in ("canceled", "expired", "rejected"):
+                        stop_live_at = self.store.now_iso()
+                        break
+                if stop_live_at is None:
+                    if flat_stops is None:
+                        flat_acct = self.broker.get_account_flat(high_water_mark=self.high_water_mark)
+                        flat_stops = {
+                            str(o.get("symbol")).upper()
+                            for o in flat_acct.open_orders
+                            if str(o.get("side", "")).lower() == "sell"
+                            and o.get("stop_price") is not None
+                        }
+                    if str(row["ticker"]).upper() in flat_stops:
+                        stop_live_at = self.store.now_iso()
+
+                self.store.update_order_fill(
+                    str(coid), filled_at=filled_at, stop_live_at=stop_live_at
+                )
+                known = self._load_known_positions() or {}
+                known[str(row["ticker"]).upper()] = filled_qty
+                self._save_known_positions(known)
+                self.notify.send_order_filled(
+                    str(row["ticker"]), str(row["side"]), filled_qty, filled_price
+                )
+            elif status in ("canceled", "expired", "rejected"):
+                self.store.update_order_status(str(coid), status)
+                if status == "rejected":
+                    self._send_alert(
+                        "Order Rejected", f"{row['ticker']} ({coid}) was rejected by broker."
+                    )
+
+    def _cancel_stale_entry_orders(self) -> int:
+        """Cancel unfilled BUY entry orders older than timing.cancel_unfilled_entry_minutes."""
+        cancel_mins = float(self.cfg.get("timing", {}).get("cancel_unfilled_entry_minutes", 0))
+        if cancel_mins <= 0:
+            return 0
+
+        acct = self.broker.get_account(high_water_mark=self.high_water_mark)
+        now_utc = datetime.now(timezone.utc)
+        cancelled = 0
+        for order in acct.open_orders:
+            if str(order.get("side", "")).lower() != "buy":
+                continue
+            ts_raw = order.get("created_at") or order.get("submitted_at")
+            if not ts_raw:
+                continue
+            try:
+                created_dt = datetime.fromisoformat(str(ts_raw).replace("Z", "+00:00"))
+                if created_dt.tzinfo is None:
+                    created_dt = created_dt.replace(tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            age_seconds = (now_utc - created_dt).total_seconds()
+            if age_seconds >= cancel_mins * 60:
+                try:
+                    self.broker.cancel_order(order["id"])
+                    self._mark_cancelled(order)
+                    cancelled += 1
+                    self._send_alert(
+                        "Entry Timeout",
+                        f"{order['symbol']}: unfilled BUY order cancelled after {cancel_mins:g} min.",
+                    )
+                except Exception:
+                    logger.exception("Could not cancel stale entry order %s", order.get("id"))
+        return cancelled
+
+    def _check_drawdown_halt(self, account: AccountSnapshot) -> None:
+        """Latch drawdown_suspended on max drawdown and alert on daily loss limit."""
+        risk_cfg = self.cfg.get("risk", {})
+        max_dd = float(risk_cfg.get("max_drawdown_pct", 15))
+        daily_limit = float(risk_cfg.get("daily_loss_limit_pct", 5))
+
+        if self.high_water_mark > 0:
+            dd_pct = ((self.high_water_mark - account.equity) / self.high_water_mark) * 100
+            if dd_pct >= max_dd and not self.drawdown_suspended:
+                self._set_drawdown_suspended(True)
+                self._send_alert(
+                    "Drawdown Halt",
+                    f"Drawdown {dd_pct:.2f}% >= {max_dd:g}% limit. "
+                    "Bot suspended until scripts/reset_drawdown.py is run.",
+                )
+
+        if account.daily_start_equity > 0:
+            daily_loss_pct = (
+                (account.daily_start_equity - account.equity) / account.daily_start_equity
+            ) * 100
+            today_str = datetime.now(ET).date().isoformat()
+            if (
+                daily_loss_pct >= daily_limit
+                and self.store.get_state("last_daily_loss_alert_date") != today_str
+            ):
+                self.store.set_state("last_daily_loss_alert_date", today_str)
+                self._send_alert(
+                    "Daily Loss Limit",
+                    f"Daily loss {daily_loss_pct:.2f}% >= {daily_limit:g}% limit. "
+                    "New entries paused for today.",
+                )
+
+    def _maybe_send_daily_summary(self, clock) -> None:
+        """Send post-close daily summary once per trading day after market close."""
+        if clock.is_open:
+            return
+        now_et = datetime.now(ET)
+        today_str = now_et.date().isoformat()
+        if self.store.get_state("last_summary_date") == today_str:
+            return
+
+        cal = self.broker.get_market_calendar()
+        if cal.error or not cal.is_trading_day or not cal.close_time:
+            return
+        try:
+            hh, mm = (int(x) for x in cal.close_time.split(":"))
+            close_dt = datetime.combine(now_et.date(), dtime(hh, mm), tzinfo=ET)
+        except ValueError:
+            return
+        if now_et < close_dt:
+            return
+
+        day_start_et = datetime.combine(now_et.date(), dtime(0, 0), tzinfo=ET)
+        day_end_et = day_start_et + timedelta(days=1)
+        stats = self.store.get_daily_summary_stats(
+            day_start_et.astimezone(timezone.utc).isoformat(),
+            day_end_et.astimezone(timezone.utc).isoformat(),
+        )
+        acct = self._account_snapshot()
+        day_pnl = acct.equity - acct.daily_start_equity
+        sent = self.notify.send_daily_summary(
+            equity=acct.equity,
+            day_pnl=day_pnl,
+            positions=sorted(acct.positions),
+            proposals=stats["proposals"],
+            approvals=stats["approvals"],
+            rejections=stats["rejections"],
+            top_rejection_reasons=stats["top_rejection_reasons"],
+            ai_cost=stats["ai_cost"],
+            config_hash=self.settings.config_hash,
+        )
+        if sent:
+            self.store.set_state("last_summary_date", today_str)
+
+    def _run_safety_checks(self) -> None:
+        """Run periodic safety checks (orders, stale entries, drawdown, stops)."""
+        clock = self.broker.get_clock()
+        self._sync_orders()
+        if not clock.is_open:
+            self._maybe_send_daily_summary(clock)
+            return
+
+        self._cancel_stale_entry_orders()
+        acct = self._account_snapshot()
+        self._check_drawdown_halt(acct)
+        if not self.paused and not self.drawdown_suspended:
+            if not self._protection_check():
+                self._set_paused(True)
+                self._send_alert(
+                    "Paused",
+                    "Safety check detected an issue. Bot paused; send /resume once resolved.",
+                )
+
+    # --- LLM with retry + provider fallback ---
+
+    def _propose_with_fallback(
+        self, cycle_id: int, prompt_text: str, prompt_tickers: list[str]
+    ):
+        """Try configured LLM providers in order, with one JSON-only retry per provider."""
+        last_errors: list[str] = []
+        for prov_cfg, llm_client in self.llms:
+            prov_name = prov_cfg["name"]
+            model_name = prov_cfg["model"]
+
+            prompt_id = self.store.insert_prompt(
+                cycle_id=cycle_id,
+                provider=prov_name,
+                model=model_name,
+                prompt_text=prompt_text,
+            )
+            try:
+                result = llm_client.propose(system="", user=prompt_text)
+            except Exception as exc:
+                logger.warning("LLM provider %s failed: %s", prov_name, exc)
+                self.store.insert_response(prompt_id, str(exc), None, None, None)
+                last_errors.append(f"{prov_name}: {type(exc).__name__}: {str(exc)[:200]}")
+                continue
+
+            self.store.insert_response(
+                prompt_id, result.text, result.input_tokens, result.output_tokens, None,
+            )
+            parsed = parse_proposals(result.text, allowed_tickers=prompt_tickers)
+            if parsed.parsed_ok:
+                return parsed
+
+            # One retry with a 'valid JSON only' nudge before failing over to next provider.
+            err_hint = "; ".join(parsed.errors[:3]) or "invalid JSON"
+            nudge_prompt = (
+                f"{prompt_text}\n\n"
+                f"IMPORTANT: Your previous response could not be parsed ({err_hint}). "
+                "Return ONLY a valid JSON array matching the exact schema."
+            )
+            retry_prompt_id = self.store.insert_prompt(
+                cycle_id=cycle_id,
+                provider=prov_name,
+                model=model_name,
+                prompt_text=nudge_prompt,
+            )
+            try:
+                retry_result = llm_client.propose(system="", user=nudge_prompt)
+            except Exception as exc:
+                logger.warning("LLM retry on %s failed: %s", prov_name, exc)
+                self.store.insert_response(retry_prompt_id, str(exc), None, None, None)
+                last_errors.append(f"{prov_name} retry: {type(exc).__name__}")
+                continue
+
+            self.store.insert_response(
+                retry_prompt_id,
+                retry_result.text,
+                retry_result.input_tokens,
+                retry_result.output_tokens,
+                None,
+            )
+            parsed_retry = parse_proposals(retry_result.text, allowed_tickers=prompt_tickers)
+            parsed_retry.retry_used = True
+            if parsed_retry.parsed_ok:
+                return parsed_retry
+            last_errors.append(
+                f"{prov_name}: bad JSON ({'; '.join(parsed_retry.errors[:2])})"
+            )
+
+        if last_errors:
+            self._send_alert("LLM Error", " | ".join(last_errors)[:500])
+        return None
+
     # --- cycle ---
 
     def _run_cycle(self) -> None:
         clock = self.broker.get_clock()
+        self._sync_orders()
         if not clock.is_open:
+            self._maybe_send_daily_summary(clock)
             return
 
         cycle_id = self.store.insert_cycle(
@@ -267,7 +706,9 @@ class TradingBot:
             drawdown_suspended=self.drawdown_suspended,
         )
 
+        self._cancel_stale_entry_orders()
         account = self._account_snapshot()
+        self._check_drawdown_halt(account)
         if self.paused or self.drawdown_suspended:
             self.store.update_cycle(cycle_id, paused=self.paused,
                                     drawdown_suspended=self.drawdown_suspended)
@@ -309,18 +750,24 @@ class TradingBot:
 
         # ATR% is given so the model can pick a stop that clears the firewall's
         # ATR-multiple minimum without doing the division itself.
-        market_block = "\n".join(
+        market_lines = [
             f"{s}: last_close={i['last_close']:.2f}, RSI={i['rsi']:.1f}, "
             f"MACD={i['macd']:.4f}, ATR={i['atr']:.4f}, "
             f"ATR%={i['atr'] / i['last_close'] * 100:.2f}"
             for s, i in indicators.items()
-        )
+        ]
+        vix_obs = self.fred.get_vix()
+        if vix_obs is not None:
+            market_lines.append(f"VIX={vix_obs['value']:.2f} (date={vix_obs['date']})")
+        else:
+            market_lines.append("VIX=unavailable")
+        market_block = "\n".join(market_lines)
+
         holdings_block = "\n".join(
             f"{t}: {p['qty']} shares @ ${p['avg_entry_price']:.2f}"
             for t, p in account.positions.items()
         )
 
-        llm_cfg = self.cfg["llm"]
         prompt_text = build_prompt(
             system_prompt=(
                 "You are a research analyst for a long-only trading bot. "
@@ -335,35 +782,15 @@ class TradingBot:
             risk=self.cfg.get("risk", {}),
         )
 
-        prompt_id = self.store.insert_prompt(
-            cycle_id=cycle_id,
-            provider=llm_cfg["providers"][0]["name"],
-            model=llm_cfg["providers"][0]["model"],
-            prompt_text=prompt_text,
-        )
-
-        try:
-            result = self.llm.propose(system="", user=prompt_text)
-        except Exception as exc:
-            logger.exception("LLM call failed")
-            self.store.insert_response(prompt_id, str(exc), None, None, None)
-            self._send_alert("LLM Error", f"{type(exc).__name__}: {str(exc)[:500]}")
+        parsed = self._propose_with_fallback(cycle_id, prompt_text, prompt_tickers)
+        if parsed is None:
             self.store.update_cycle(cycle_id)
             return
-
-        self.store.insert_response(
-            prompt_id, result.text, result.input_tokens, result.output_tokens, None,
-        )
-
-        parsed = parse_proposals(result.text, allowed_tickers=prompt_tickers)
         if parsed.errors:
             logger.warning("LLM proposal errors: %s", "; ".join(parsed.errors))
         if parsed.missing_tickers:
             logger.info("No valid proposal for: %s (positions unchanged)",
                         ", ".join(parsed.missing_tickers))
-        if not parsed.parsed_ok:
-            self.store.update_cycle(cycle_id)
-            return
 
         # The LLM call can take a minute; refresh the clock before validating.
         clock = self.broker.get_clock()
@@ -433,7 +860,7 @@ class TradingBot:
         client_order_id = f"{self.cfg['mode']}-c{cycle_id}-{ticker}-buy"
         # Apply entry limit buffer (small % above the ask so the limit order is more likely to fill)
         entry_buffer_pct = self.cfg.get("execution", {}).get("entry_limit_buffer_pct", 0.0)
-        buffered_entry = decision.entry * (1 + entry_buffer_pct / 100.0)
+        buffered_entry = _round_price(decision.entry * (1 + entry_buffer_pct / 100.0))
         try:
             order = self.broker.submit_bracket_order(
                 symbol=ticker,
@@ -442,6 +869,7 @@ class TradingBot:
                 stop_price=decision.stop,
                 target_price=decision.target,
                 client_order_id=client_order_id,
+                time_in_force=TimeInForce.GTC,
             )
         except Exception as exc:
             logger.exception("Bracket order failed for %s", ticker)
@@ -455,7 +883,7 @@ class TradingBot:
                 side="BUY",
                 order_type="limit",
                 qty=decision.shares,
-                limit_price=decision.entry,
+                limit_price=buffered_entry,
                 stop_price=decision.stop,
                 take_profit_price=decision.target,
                 client_order_id=str(getattr(order, "client_order_id", None) or client_order_id),
@@ -468,7 +896,7 @@ class TradingBot:
             )
 
         self.notify.send_trade_notification(
-            ticker, "BUY", decision.shares, decision.entry, decision.stop, decision.target,
+            ticker, "BUY", decision.shares, buffered_entry, decision.stop, decision.target,
         )
         return True
 
@@ -509,7 +937,13 @@ class TradingBot:
             self.notify.send_message(text + ". Stops/targets on open positions stay active.")
         elif name == "/resume":
             self._set_paused(False)
-            self.notify.send_message("Resumed new entries.")
+            if self.drawdown_suspended:
+                self.notify.send_message(
+                    "Manual pause cleared, but trading remains halted by drawdown limit. "
+                    "Run scripts/reset_drawdown.py after review."
+                )
+            else:
+                self.notify.send_message("Resumed new entries.")
         elif name == "/flatten":
             self._set_paused(True)
             cancelled, closed, failed, remaining = self._flatten_all()
@@ -592,8 +1026,10 @@ class TradingBot:
         threading.Thread(target=self._poll_loop, daemon=True, name="telegram-poll").start()
 
         cycle_seconds = float(self.cfg["cycle_minutes"]) * 60
+        safety_seconds = float(self.cfg.get("safety_check_minutes", 5)) * 60
         heartbeat_seconds = float(self.cfg["monitoring"].get("heartbeat_minutes", 5)) * 60
         next_cycle = time.monotonic()
+        next_safety = time.monotonic() + safety_seconds
         next_heartbeat = time.monotonic()
 
         while not self._stop_event.is_set():
@@ -608,6 +1044,16 @@ class TradingBot:
                         "Cycle Error", f"{type(exc).__name__}: {str(exc)[:500]}"
                     )
                 next_cycle = time.monotonic() + cycle_seconds
+
+            if time.monotonic() >= next_safety:
+                try:
+                    self._run_safety_checks()
+                except Exception as exc:
+                    logger.exception("Safety check failed")
+                    self._send_alert(
+                        "Safety Check Error", f"{type(exc).__name__}: {str(exc)[:500]}"
+                    )
+                next_safety = time.monotonic() + safety_seconds
 
             # Heartbeat is independent of the market being open or the bot being paused.
             if time.monotonic() >= next_heartbeat:

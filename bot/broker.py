@@ -29,9 +29,11 @@ from alpaca.trading.models import Calendar, TradeAccount
 from alpaca.trading.requests import (
     GetCalendarRequest,
     GetOrdersRequest,
+    GetPortfolioHistoryRequest,
     LimitOrderRequest,
     MarketOrderRequest,
     StopLossRequest,
+    StopOrderRequest,
     TakeProfitRequest,
 )
 from requests.exceptions import RequestException
@@ -161,6 +163,12 @@ class Broker:
         )
 
     @staticmethod
+    def _iso_dt(val: Any) -> str | None:
+        if val is None:
+            return None
+        return val.isoformat() if hasattr(val, "isoformat") else str(val)
+
+    @staticmethod
     def _order_to_dict(o: Any, include_legs: bool = True) -> dict[str, Any]:
         d: dict[str, Any] = {
             "id": str(o.id),
@@ -168,10 +176,19 @@ class Broker:
             "symbol": o.symbol,
             "side": _enum_val(o.side),
             "type": _enum_val(o.order_type),
+            "order_class": _enum_val(getattr(o, "order_class", None)),
+            "time_in_force": _enum_val(getattr(o, "time_in_force", None)),
             "status": _enum_val(o.status),
             "qty": float(o.qty) if o.qty else 0,
+            "filled_qty": float(o.filled_qty) if getattr(o, "filled_qty", None) else 0.0,
+            "filled_avg_price": (
+                float(o.filled_avg_price) if getattr(o, "filled_avg_price", None) else None
+            ),
             "limit_price": float(o.limit_price) if o.limit_price else None,
             "stop_price": float(o.stop_price) if o.stop_price else None,
+            "created_at": Broker._iso_dt(getattr(o, "created_at", None)),
+            "submitted_at": Broker._iso_dt(getattr(o, "submitted_at", None)),
+            "filled_at": Broker._iso_dt(getattr(o, "filled_at", None)),
         }
         if include_legs:
             d["legs"] = [
@@ -428,7 +445,7 @@ class Broker:
         stop_price: float,
         target_price: float,
         client_order_id: str,
-        time_in_force: TimeInForce = TimeInForce.DAY,
+        time_in_force: TimeInForce = TimeInForce.GTC,
     ) -> Any:
         """Submit a long bracket order (limit entry, stop loss, take profit).
 
@@ -492,6 +509,53 @@ class Broker:
         )
         description = f"market order {symbol} {_enum_val(side)} {qty}"
         return self._submit(request, client_order_id, description)
+
+    def submit_stop_order(
+        self,
+        symbol: str,
+        qty: float,
+        stop_price: float,
+        client_order_id: str,
+        time_in_force: TimeInForce = TimeInForce.GTC,
+    ) -> Any:
+        """Submit a protective sell-side stop order for an existing long position."""
+        if not client_order_id:
+            raise ValueError("client_order_id is required")
+        if qty <= 0:
+            raise ValueError(f"Quantity must be > 0, got {qty}")
+        stop = _round_price(stop_price)
+        if stop <= 0:
+            raise ValueError(f"Stop price must be > 0, got {stop}")
+
+        request = StopOrderRequest(
+            symbol=symbol,
+            qty=qty,
+            side=OrderSide.SELL,
+            time_in_force=time_in_force,
+            stop_price=stop,
+            client_order_id=client_order_id,
+        )
+        description = f"stop order {symbol} SELL {qty} @ {stop}"
+        return self._submit(request, client_order_id, description)
+
+    def get_peak_equity_from_history(self, period: str = "1A") -> float | None:
+        """Fetch historical peak equity from Alpaca portfolio history, or None."""
+        try:
+            hist = self._read(
+                "portfolio history",
+                lambda: self._trading.get_portfolio_history(
+                    GetPortfolioHistoryRequest(period=period, timeframe="1D")
+                ),
+            )
+            values = [
+                float(v)
+                for v in (getattr(hist, "equity", None) or [])
+                if v is not None and math.isfinite(float(v)) and float(v) > 0
+            ]
+            return max(values) if values else None
+        except (APIError, RequestException, ValueError, TypeError) as exc:
+            logger.warning("Could not fetch portfolio history for HWM rebuild: %s", exc)
+            return None
 
     def cancel_order(self, order_id: str) -> None:
         try:

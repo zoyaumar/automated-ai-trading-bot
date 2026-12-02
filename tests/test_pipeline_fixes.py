@@ -1,0 +1,352 @@
+"""Unit tests covering pre-deployment fixes across notify, broker, store, main, and scripts."""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import pytest
+import requests
+from alpaca.trading.enums import OrderSide, TimeInForce
+
+from bot.broker import Broker, BrokerAccount, BrokerClock, MarketCalendar
+from bot.llm.base import LLMResult
+from bot.main import ET, TradingBot
+from bot.notify import TelegramClient
+from bot.risk import AccountSnapshot
+from bot.store import Store
+from scripts.audit import run_audit
+from scripts.reset_drawdown import reset_drawdown
+
+
+# ---------------------------------------------------------------------------
+# notify.py: HTTP 400 formatting fallback
+# ---------------------------------------------------------------------------
+
+def test_telegram_400_formatting_falls_back_to_plain_text() -> None:
+    client = TelegramClient(bot_token="fake:TOKEN", chat_id="123")
+    calls: list[dict] = []
+
+    def fake_post(url, json=None, timeout=None):
+        calls.append(json)
+        resp = MagicMock(spec=requests.Response)
+        if len(calls) == 1:
+            resp.status_code = 400
+            resp.json.return_value = {
+                "ok": False,
+                "description": "Bad Request: can't parse entities: Unexpected end tag",
+            }
+        else:
+            resp.status_code = 200
+        return resp
+
+    with patch("bot.notify.requests.post", side_effect=fake_post):
+        ok = client.send_message("<b>broken<tag></b>")
+
+    assert ok is True
+    assert len(calls) == 2
+    assert calls[0]["parse_mode"] == "HTML"
+    assert "parse_mode" not in calls[1]
+    assert "<b>" not in calls[1]["text"]
+
+
+def test_telegram_400_non_formatting_does_not_retry() -> None:
+    client = TelegramClient(bot_token="fake:TOKEN", chat_id="123")
+    resp = MagicMock(spec=requests.Response)
+    resp.status_code = 400
+    resp.json.return_value = {"ok": False, "description": "Bad Request: chat not found"}
+
+    with patch("bot.notify.requests.post", return_value=resp) as mock_post:
+        ok = client.send_message("<b>hello</b>")
+
+    assert ok is False
+    assert mock_post.call_count == 1
+
+
+# ---------------------------------------------------------------------------
+# broker.py: GTC bracket default, submit_stop_order, HWM history
+# ---------------------------------------------------------------------------
+
+def test_broker_submit_bracket_defaults_to_gtc() -> None:
+    broker = Broker("k", "s", paper=True)
+    submitted_reqs = []
+    broker._trading = MagicMock()
+    broker._trading.submit_order.side_effect = lambda r: (submitted_reqs.append(r), SimpleNamespace(client_order_id=r.client_order_id))[1]
+
+    broker.submit_bracket_order(
+        symbol="AAPL", qty=5, entry_price=150.0, stop_price=140.0, target_price=170.0,
+        client_order_id="paper-c1-AAPL-buy",
+    )
+    assert submitted_reqs[0].time_in_force == TimeInForce.GTC
+
+
+def test_broker_submit_stop_order() -> None:
+    broker = Broker("k", "s", paper=True)
+    submitted_reqs = []
+    broker._trading = MagicMock()
+    broker._trading.submit_order.side_effect = lambda r: (submitted_reqs.append(r), SimpleNamespace(client_order_id=r.client_order_id))[1]
+
+    broker.submit_stop_order("AAPL", qty=5, stop_price=140.123, client_order_id="stop-1")
+    req = submitted_reqs[0]
+    assert req.side == OrderSide.SELL
+    assert req.stop_price == 140.12
+    assert req.time_in_force == TimeInForce.GTC
+
+
+def test_broker_get_peak_equity_from_history() -> None:
+    broker = Broker("k", "s", paper=True)
+    broker._trading = MagicMock()
+    broker._trading.get_portfolio_history.return_value = SimpleNamespace(
+        equity=[100_000.0, 108_500.0, None, 104_000.0]
+    )
+    assert broker.get_peak_equity_from_history() == 108_500.0
+
+    broker._trading.get_portfolio_history.side_effect = requests.ConnectionError("down")
+    assert broker.get_peak_equity_from_history() is None
+
+
+# ---------------------------------------------------------------------------
+# TradingBot helper tests (isolated with tmp_path DB + mocked clients)
+# ---------------------------------------------------------------------------
+
+def _make_bot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TradingBot:
+    import yaml
+
+    cfg = {
+        "mode": "paper",
+        "cycle_minutes": 30,
+        "safety_check_minutes": 5,
+        "watchlist": ["AAPL", "MSFT"],
+        "risk": {
+            "max_risk_per_trade_pct": 2, "max_position_pct": 15,
+            "max_open_positions": 5, "max_total_open_risk_pct": 4,
+            "min_cash_pct": 15, "daily_loss_limit_pct": 5,
+            "max_drawdown_pct": 15, "min_stop_atr_multiple": 1.5,
+            "max_stop_pct": 8, "min_reward_to_risk": 1.5,
+        },
+        "timing": {
+            "skip_first_minutes": 15, "skip_last_minutes": 30,
+            "max_data_age_seconds": 120, "cancel_unfilled_entry_minutes": 10,
+            "earnings_skip_trading_days": 1,
+        },
+        "news": {"headlines_enabled": False, "earnings_filter_enabled": False},
+        "llm": {
+            "providers": [
+                {
+                    "name": "primary", "provider": "openai_compat",
+                    "base_url": "https://primary.example/v1", "model": "m1",
+                    "api_key_env": "TEST_PRIMARY_KEY",
+                },
+                {
+                    "name": "backup", "provider": "openai_compat",
+                    "base_url": "https://backup.example/v1", "model": "m2",
+                    "api_key_env": "TEST_BACKUP_KEY",
+                },
+            ],
+            "timeout_seconds": 10,
+            "max_calls_per_day": 50,
+            "monthly_budget_usd": 0,
+            "input_cost_per_mtok": 0,
+            "output_cost_per_mtok": 0,
+        },
+        "execution": {"entry_limit_buffer_pct": 0.1},
+        "monitoring": {"heartbeat_minutes": 5, "alert_after_minutes": 15},
+    }
+    cfg_path = tmp_path / "config.yaml"
+    cfg_path.write_text(yaml.dump(cfg), encoding="utf-8")
+
+    monkeypatch.setenv("ALPACA_PAPER_KEY", "pk_test")
+    monkeypatch.setenv("ALPACA_PAPER_SECRET", "sk_test")
+    monkeypatch.setenv("TEST_PRIMARY_KEY", "k1")
+    monkeypatch.setenv("TEST_BACKUP_KEY", "k2")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:ABC")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "999")
+    monkeypatch.setenv("HEARTBEAT_URL", "")
+    monkeypatch.chdir(tmp_path)
+
+    bot = TradingBot(str(cfg_path))
+    bot.notify.send_message = MagicMock(return_value=True)
+    bot.notify.send_alert = MagicMock(return_value=True)
+    bot.notify.send_order_filled = MagicMock(return_value=True)
+    bot.notify.send_daily_summary = MagicMock(return_value=True)
+    return bot
+
+
+def test_llm_json_retry_and_provider_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bot = _make_bot(tmp_path, monkeypatch)
+    cid = bot.store.insert_cycle("paper", bot.settings.config_hash, True, False, False)
+
+    primary_llm = bot.llms[0][1]
+    backup_llm = bot.llms[1][1]
+
+    # Case 1: primary returns garbage then valid JSON on nudge retry
+    primary_llm.propose = MagicMock(side_effect=[
+        LLMResult(text="oops not json", input_tokens=5, output_tokens=5),
+        LLMResult(text='[{"action":"HOLD","ticker":"AAPL","reasoning":"ok"}]', input_tokens=6, output_tokens=6),
+    ])
+    parsed = bot._propose_with_fallback(cid, "prompt", ["AAPL"])
+    assert parsed is not None and parsed.parsed_ok is True and parsed.retry_used is True
+
+    # Case 2: primary raises, falls back to backup
+    primary_llm.propose = MagicMock(side_effect=RuntimeError("rate limited"))
+    backup_llm.propose = MagicMock(return_value=LLMResult(
+        text='[{"action":"HOLD","ticker":"AAPL","reasoning":"from backup"}]',
+        input_tokens=4, output_tokens=4,
+    ))
+    parsed2 = bot._propose_with_fallback(cid, "prompt", ["AAPL"])
+    assert parsed2 is not None and parsed2.proposals[0].reasoning == "from backup"
+    bot.store.close()
+
+
+def test_cancel_stale_entry_orders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bot = _make_bot(tmp_path, monkeypatch)
+    cid = bot.store.insert_cycle("paper", bot.settings.config_hash, True, False, False)
+    bot.store.insert_order(cid, "AAPL", "BUY", "limit", 10, 150.0, 140.0, 170.0, "coid-old", "submitted")
+    bot.store.insert_order(cid, "MSFT", "BUY", "limit", 5, 300.0, 285.0, 330.0, "coid-new", "submitted")
+
+    old_ts = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat()
+    new_ts = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat()
+    bot.broker.get_account = MagicMock(return_value=BrokerAccount(
+        equity=100_000.0, cash=100_000.0, buying_power=100_000.0,
+        positions={},
+        open_orders=[
+            {"id": "ord-1", "client_order_id": "coid-old", "symbol": "AAPL", "side": "buy", "created_at": old_ts},
+            {"id": "ord-2", "client_order_id": "coid-new", "symbol": "MSFT", "side": "buy", "created_at": new_ts},
+            {"id": "ord-3", "client_order_id": "stop-1", "symbol": "NVDA", "side": "sell", "created_at": old_ts},
+        ],
+        daily_start_equity=100_000.0, high_water_mark=100_000.0,
+    ))
+    bot.broker.cancel_order = MagicMock()
+
+    cancelled = bot._cancel_stale_entry_orders()
+    assert cancelled == 1
+    bot.broker.cancel_order.assert_called_once_with("ord-1")
+    assert bot.store.get_orders_by_status("submitted")[0]["client_order_id"] == "coid-new"
+    bot.store.close()
+
+
+def test_sync_orders_records_fill_and_notifies(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bot = _make_bot(tmp_path, monkeypatch)
+    cid = bot.store.insert_cycle("paper", bot.settings.config_hash, True, False, False)
+    bot.store.insert_order(cid, "AAPL", "BUY", "limit", 10, 150.0, 140.0, 170.0, "coid-fill", "submitted")
+
+    filled_at = datetime.now(timezone.utc)
+    bot.broker.get_order_by_client_id = MagicMock(return_value=SimpleNamespace(
+        status="filled",
+        filled_at=filled_at,
+        filled_qty="10",
+        filled_avg_price="149.95",
+        legs=[SimpleNamespace(stop_price="140.0", status="held")],
+    ))
+
+    bot._sync_orders()
+    rows = bot.store.fetch_all("SELECT * FROM orders WHERE client_order_id='coid-fill'")
+    assert rows[0]["status"] == "filled"
+    assert rows[0]["filled_at"] is not None
+    assert rows[0]["stop_live_at"] is not None
+    bot.notify.send_order_filled.assert_called_once_with("AAPL", "BUY", 10.0, 149.95)
+    assert bot._load_known_positions() == {"AAPL": 10.0}
+    bot.store.close()
+
+
+def test_missing_stop_recovery_and_emergency_close(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bot = _make_bot(tmp_path, monkeypatch)
+    cid = bot.store.insert_cycle("paper", bot.settings.config_hash, True, False, False)
+    bot.store.insert_order(cid, "AAPL", "BUY", "limit", 10, 150.0, 140.0, 170.0, "coid-1", "filled")
+    bot._save_known_positions({"AAPL": 10.0})
+
+    # Re-submit succeeds
+    bot.broker.reconcile = MagicMock(side_effect=[
+        {"positions": {"AAPL": 10.0}, "open_orders": [], "unprotected_positions": ["AAPL"]},
+        {"positions": {"AAPL": 10.0}, "open_orders": [], "unprotected_positions": []},
+        {"positions": {"AAPL": 10.0}, "open_orders": [], "unprotected_positions": []},
+    ])
+    bot.broker.submit_stop_order = MagicMock()
+    assert bot._protection_check() is True
+    bot.broker.submit_stop_order.assert_called_once()
+
+    # Re-submit fails -> closes position and returns False
+    bot.broker.reconcile = MagicMock(return_value={
+        "positions": {"AAPL": 10.0}, "open_orders": [], "unprotected_positions": ["AAPL"]
+    })
+    bot.broker.submit_stop_order = MagicMock(side_effect=RuntimeError("insufficient qty"))
+    bot.broker.close_position = MagicMock()
+    assert bot._protection_check() is False
+    bot.broker.close_position.assert_called_once_with("AAPL")
+    bot.store.close()
+
+
+def test_reconcile_external_activity_detects_manual_trade(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bot = _make_bot(tmp_path, monkeypatch)
+    bot._save_known_positions({})
+    rec = {
+        "positions": {"NVDA": 5.0},
+        "open_orders": [],
+        "unprotected_positions": [],
+    }
+    assert bot._reconcile_external_activity(rec) is False
+    alerts = bot.store.fetch_all("SELECT kind FROM alerts")
+    assert alerts[-1]["kind"] == "Reconciliation Mismatch"
+    bot.store.close()
+
+
+def test_drawdown_halt_latch_and_reset_script(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bot = _make_bot(tmp_path, monkeypatch)
+    bot.high_water_mark = 100_000.0
+    acct = AccountSnapshot(
+        equity=84_000.0, cash=84_000.0, buying_power=84_000.0,
+        positions={}, open_orders=[], daily_start_equity=100_000.0,
+        high_water_mark=100_000.0,
+    )
+    bot._check_drawdown_halt(acct)
+    assert bot.drawdown_suspended is True
+    assert bot.store.get_state("drawdown_suspended") == "1"
+
+    # /resume clears manual pause but preserves drawdown suspension
+    bot._set_paused(True)
+    bot._handle_command("/resume")
+    assert bot.paused is False
+    assert bot.drawdown_suspended is True
+    bot.store.close()
+
+    # reset_drawdown clears drawdown_suspended
+    assert reset_drawdown(str(tmp_path / "data/bot.db"), confirm=True) is True
+    s = Store(str(tmp_path / "data/bot.db"))
+    assert s.get_state("drawdown_suspended") == "0"
+    s.close()
+
+
+def test_daily_summary_and_audit_script(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    bot = _make_bot(tmp_path, monkeypatch)
+    cid = bot.store.insert_cycle("paper", bot.settings.config_hash, True, False, False)
+    bot.store.insert_proposal(cid, "AAPL", "BUY", 0.8, 4.0, 8.0, "good")
+    bot.store.insert_decision(cid, "AAPL", True, 10, 150.0, 144.0, 162.0, "approved", bot.settings.config_hash)
+    bot.store.insert_order(cid, "AAPL", "BUY", "limit", 10, 150.0, 144.0, 162.0, "c1-aapl", "submitted")
+    now_iso = datetime.now(timezone.utc).isoformat()
+    bot.store.update_order_fill("c1-aapl", filled_at=now_iso, stop_live_at=now_iso)
+
+    bot.broker.get_market_calendar = MagicMock(return_value=MarketCalendar(
+        is_trading_day=True, is_holiday=False, open_time="09:30", close_time="00:00", is_early_close=False,
+    ))
+    bot.broker.get_account = MagicMock(return_value=BrokerAccount(
+        equity=101_000.0, cash=90_000.0, buying_power=90_000.0,
+        positions={"AAPL": {"qty": 10}}, open_orders=[],
+        daily_start_equity=100_000.0, high_water_mark=101_000.0,
+    ))
+    bot.broker.get_account_flat = bot.broker.get_account
+    bot.high_water_mark = 101_000.0
+
+    clock = BrokerClock(is_open=False, minutes_since_open=None, minutes_to_close=None, next_open=None, next_close=None)
+    bot._maybe_send_daily_summary(clock)
+    bot.notify.send_daily_summary.assert_called_once()
+    assert bot.store.get_state("last_summary_date") == datetime.now(ET).date().isoformat()
+    bot.store.close()
+
+    report = run_audit(str(tmp_path / "data/bot.db"))
+    assert report["rule_violations"] == 0
+    assert report["stop_coverage_issues"] == 0
+    assert report["daily_summary_ok"] is True

@@ -7,20 +7,18 @@ Messages are sent with parse_mode=HTML. Anything building its own text for
 send_message must escape dynamic values (see _e). Failures are logged without
 exception messages or URLs, since both can contain the bot token.
 
-All sends are non-blocking: they are queued and executed by a background
-worker thread so the trading loop never waits on Telegram.
+Sends execute synchronously with a 10s HTTP timeout and one retry on transient
+errors/429s so callers get accurate delivery booleans and shutdown alerts flush
+before exit.
 """
 
 from __future__ import annotations
 
 import html
 import logging
-import queue
 import re
-import threading
 import time
-from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any
 
 import requests
 
@@ -68,14 +66,6 @@ def _fmt_qty(qty: float) -> str:
 
 def _fmt_signed_money(value: float) -> str:
     return f"{'+' if value >= 0 else '-'}${abs(value):,.2f}"
-
-
-@dataclass
-class _SendTask:
-    """Queued send task."""
-    text: str
-    parse_mode: Optional[str]
-    callback: Optional[callable] = None  # optional callback with (ok: bool) arg
 
 
 class HeartbeatMonitor:
@@ -149,6 +139,7 @@ class TelegramClient:
 
         self._offset: int | None = None
         self._poll_backoff: float = 0.0
+        self._last_error_description: str = ""
 
         if self.chat_id.startswith("-") and self.allowed_user_id is None:
             logger.warning(
@@ -160,6 +151,7 @@ class TelegramClient:
 
     def _send(self, text: str, parse_mode: str | None) -> tuple[bool, int | None, float]:
         """One sendMessage attempt. Returns (ok, http_status, retry_after)."""
+        self._last_error_description = ""
         payload: dict[str, Any] = {
             "chat_id": self.chat_id,
             "text": text,
@@ -185,6 +177,7 @@ class TelegramClient:
             retry_after = float((body.get("parameters") or {}).get("retry_after", 0))
         except (ValueError, TypeError, AttributeError):
             pass
+        self._last_error_description = description
         logger.error("Telegram sendMessage failed: HTTP %s %s", resp.status_code, description)
         return False, resp.status_code, retry_after
 
@@ -217,14 +210,8 @@ class TelegramClient:
         if status == 400 and parse_mode is not None:
             # Formatting rejected. Don't lose the message; resend as plain text.
             # Only retry if the error description indicates a formatting issue
-            # (bad chat ID, unauthorized, etc. would just fail again)
-            desc = ""
-            try:
-                resp = requests.post(f"{self.base_url}/sendMessage", json=payload, timeout=10)
-                body = resp.json()
-                desc = str(body.get("description", "")).lower()
-            except Exception:
-                pass
+            # (bad chat ID, unauthorized, etc. would just fail again).
+            desc = getattr(self, "_last_error_description", "").lower()
             is_formatting = any(e in desc for e in _FORMATTING_ERRORS)
             if is_formatting:
                 ok, _, _ = self._send(_truncate(_strip_html(text), SAFE_MESSAGE_LEN), None)

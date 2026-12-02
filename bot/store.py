@@ -455,3 +455,83 @@ class Store:
                 "updated_at=excluded.updated_at",
                 (key, value, self.now_iso()),
             )
+
+    # --- queries for reconciliation, summaries, and audit ---
+
+    def get_orders_by_status(self, status: str) -> list[dict[str, Any]]:
+        if status not in _ORDER_STATUSES:
+            raise ValueError(f"invalid order status: {status!r}")
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM orders WHERE status=? ORDER BY id ASC", (status,)
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_latest_stop_for_symbol(self, symbol: str) -> float | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT stop_price FROM orders "
+                "WHERE UPPER(ticker)=UPPER(?) AND side='BUY' "
+                "AND status IN ('submitted', 'filled') AND stop_price IS NOT NULL "
+                "ORDER BY id DESC LIMIT 1",
+                (symbol,),
+            ).fetchone()
+            return float(row["stop_price"]) if row else None
+
+    def get_tracked_client_order_ids(self) -> set[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT client_order_id FROM orders WHERE client_order_id IS NOT NULL"
+            ).fetchall()
+            return {str(r["client_order_id"]) for r in rows}
+
+    def get_bot_active_symbols(self) -> set[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT UPPER(ticker) AS ticker FROM orders "
+                "WHERE side='BUY' AND status IN ('submitted', 'filled')"
+            ).fetchall()
+            return {str(r["ticker"]) for r in rows}
+
+    def get_daily_summary_stats(self, start_iso: str, end_iso: str) -> dict[str, Any]:
+        with self._lock:
+            proposals = self._conn.execute(
+                "SELECT COUNT(*) FROM proposals WHERE received_at >= ? AND received_at < ?",
+                (start_iso, end_iso),
+            ).fetchone()[0]
+            approvals = self._conn.execute(
+                "SELECT COUNT(*) FROM decisions "
+                "WHERE decided_at >= ? AND decided_at < ? "
+                "AND approved=1 AND COALESCE(reason, '') != 'hold'",
+                (start_iso, end_iso),
+            ).fetchone()[0]
+            rejections = self._conn.execute(
+                "SELECT COUNT(*) FROM decisions "
+                "WHERE decided_at >= ? AND decided_at < ? AND approved=0",
+                (start_iso, end_iso),
+            ).fetchone()[0]
+            reason_rows = self._conn.execute(
+                "SELECT reason, COUNT(*) AS cnt FROM decisions "
+                "WHERE decided_at >= ? AND decided_at < ? "
+                "AND approved=0 AND COALESCE(reason, '') != '' "
+                "GROUP BY reason ORDER BY cnt DESC LIMIT 5",
+                (start_iso, end_iso),
+            ).fetchall()
+            ai_cost = self._conn.execute(
+                "SELECT COALESCE(SUM(cost_usd), 0.0) FROM responses "
+                "WHERE received_at >= ? AND received_at < ?",
+                (start_iso, end_iso),
+            ).fetchone()[0]
+            return {
+                "proposals": int(proposals),
+                "approvals": int(approvals),
+                "rejections": int(rejections),
+                "top_rejection_reasons": [str(r["reason"]) for r in reason_rows],
+                "ai_cost": float(ai_cost or 0.0),
+            }
+
+    def fetch_all(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        """Read-only query helper for reporting and audit scripts."""
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [dict(r) for r in rows]
