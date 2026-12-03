@@ -16,6 +16,7 @@ import queue
 import signal
 import threading
 import time
+import uuid
 from datetime import datetime, time as dtime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -58,6 +59,9 @@ class TradingBot:
         self.settings = Settings(config_path)
         self.cfg = self.settings.as_dict
         self.store = Store("data/bot.db")
+        # Unique session ID to avoid "client_order_id must be unique" errors
+        # from previous deploys/sessions (Alpaca permanently rejects duplicates).
+        self.session_id = uuid.uuid4().hex[:8]
         self._stop_event = threading.Event()
         self._commands: queue.Queue[str] = queue.Queue()
 
@@ -353,7 +357,7 @@ class TradingBot:
             qty = float(rec.get("positions", {}).get(sym, 0.0))
             stop_price = self.store.get_latest_stop_for_symbol(sym)
             if stop_price is not None and qty > 0:
-                coid = f"{self.cfg['mode']}-rec-{int(time.time())}-{sym}-stop"
+                coid = f"{self.cfg['mode']}-rec-{int(time.time())}-{sym}-stop-{self.session_id}"
                 try:
                     self.broker.submit_stop_order(
                         symbol=sym, qty=qty, stop_price=stop_price, client_order_id=coid,
@@ -866,7 +870,9 @@ class TradingBot:
 
     def _execute_buy(self, cycle_id: int, ticker: str, decision) -> bool:
         # Deterministic: a retry of the same cycle/ticker can't create a duplicate.
-        client_order_id = f"{self.cfg['mode']}-c{cycle_id}-{ticker}-buy"
+        # Include session_id to avoid "client_order_id must be unique" errors
+        # from previous deploys/sessions (Alpaca permanently rejects duplicates).
+        client_order_id = f"{self.cfg['mode']}-c{cycle_id}-{ticker}-buy-{self.session_id}"
         # Apply entry limit buffer (small % above the ask so the limit order is more likely to fill)
         entry_buffer_pct = self.cfg.get("execution", {}).get("entry_limit_buffer_pct", 0.0)
         buffered_entry = _round_price(decision.entry * (1 + entry_buffer_pct / 100.0))
