@@ -1,23 +1,28 @@
-app = "trading-bot"
-primary_region = "iad"
+# fly.toml app configuration file generated for trading-bot-zoya on 2026-12-02T19:02:33-05:00
+#
+# See https://docs.fly.io/reference/configuration for information about how to use this file.
+#
 
-[build]
-  dockerfile = "Dockerfile"
-
-[env]
-  PYTHONUNBUFFERED = "1"
-
-[processes]
-  bot = "python -m bot.main"
-
-[mounts]
-  source = "bot_data"
-  destination = "/data"
-
-[vm]
-  size = "shared-cpu-1x"
-  memory = "256mb"
-  cpus = 1
+app = 'trading-bot-zoya'
+primary_region = 'iad'
 
 [experimental]
   auto_rollback = true
+
+[build]
+  dockerfile = 'Dockerfile'
+
+[env]
+  PYTHONUNBUFFERED = '1'
+
+[processes]
+  bot = 'python -m bot.main'
+
+[[mounts]]
+  source = 'bot_data'
+  destination = '/data'
+
+[[vm]]
+  size = 'shared-cpu-1x'
+  memory = '256mb'
+  cpus = 1

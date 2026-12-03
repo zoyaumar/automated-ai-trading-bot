@@ -1,0 +1,41 @@
+# flyctl launch added from .gitignore
+# Secrets
+**/.env
+
+# Python
+**/__pycache__
+**/*.py[cod]
+**/*.pyo
+**/*.pyd
+**/.venv
+**/venv
+**/.env
+**/.pytest_cache
+
+# Data and logs
+**/data
+**/*.db
+**/*.log
+**/.history
+
+# IDE
+**/.vscode
+**/.idea
+**/*.swp
+**/*.swo
+**/*~
+
+# OS
+**/.DS_Store
+**/Thumbs.db
+
+# Distribution
+**/dist
+**/build
+**/*.egg-info
+
+# flyctl launch added from .pytest_cache/.gitignore
+# Created by pytest automatically.
+.pytest_cache/**/*
+fly.toml
+.git
