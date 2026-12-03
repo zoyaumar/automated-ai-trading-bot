@@ -222,9 +222,10 @@ class TelegramClient:
                                 entry: float, stop: float, target: float) -> bool:
         msg = (
             f"<b>Order placed</b>\n<b>Side:</b> {_e(side)}\n"
-            f"<b>Ticker:</b> <code>{_e(ticker)}</code>\n<b>Qty:</b> {_fmt_qty(qty)}\n"
-            f"<b>Entry:</b> ${entry:.4f}\n<b>Stop:</b> ${stop:.4f}\n"
-            f"<b>Target:</b> ${target:.4f}"
+            f"<b>Ticker:</b> <code>{_e(ticker)}</code>\n<b>Qty:</b> <code>{_e(_fmt_qty(qty))}</code>\n"
+            f"<b>Entry:</b> <code>${_e(f'{entry:.4f}')}</code>\n"
+            f"<b>Stop:</b> <code>${_e(f'{stop:.4f}')}</code>\n"
+            f"<b>Target:</b> <code>${_e(f'{target:.4f}')}</code>"
         )
         return self.send_message(msg)
 
@@ -232,8 +233,8 @@ class TelegramClient:
                           filled_price: float) -> bool:
         msg = (
             f"<b>Order filled</b>\n<b>Side:</b> {_e(side)}\n"
-            f"<b>Ticker:</b> <code>{_e(ticker)}</code>\n<b>Qty:</b> {_fmt_qty(qty)}\n"
-            f"<b>Fill price:</b> ${filled_price:.4f}"
+            f"<b>Ticker:</b> <code>{_e(ticker)}</code>\n<b>Qty:</b> <code>{_e(_fmt_qty(qty))}</code>\n"
+            f"<b>Fill price:</b> <code>${_e(f'{filled_price:.4f}')}</code>"
         )
         return self.send_message(msg)
 
@@ -248,14 +249,14 @@ class TelegramClient:
                            config_hash: str) -> bool:
         lines = [
             "<b>Daily Summary</b>",
-            f"Equity: ${equity:,.2f}\nDay P&amp;L: {_fmt_signed_money(day_pnl)}",
+            f"Equity: <code>${_e(f'{equity:,.2f}')}</code>\nDay P&amp;L: <code>{_e(_fmt_signed_money(day_pnl))}</code>",
             f"Open positions: {_e(', '.join(positions)) if positions else 'none'}",
             f"Proposals: {proposals}, Approved: {approvals}, Rejected: {rejections}",
         ]
         if top_rejection_reasons:
             lines.append("<b>Top rejection reasons:</b>")
             lines.extend(f"• {_e(_truncate(r, 300))}" for r in top_rejection_reasons[:5])
-        lines += [f"AI cost: ${ai_cost:.4f}", f"Config hash: <code>{_e(config_hash)}</code>"]
+        lines += [f"AI cost: <code>${_e(f'{ai_cost:.4f}')}</code>", f"Config hash: <code>{_e(config_hash)}</code>"]
         return self.send_message("\n".join(lines))
 
     # --- heartbeat (delegated to HeartbeatMonitor) ---

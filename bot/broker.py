@@ -621,6 +621,20 @@ class Broker:
         individual orders, and compares quantities so a partial fill or resized
         stop is caught too.
         """
+        stop_qty = self.get_existing_stop_quantities()
+        return sorted(
+            s
+            for s, q in broker_positions.items()
+            if q > 0 and stop_qty.get(s, 0.0) < q - qty_tolerance
+        )
+
+    def get_existing_stop_quantities(self) -> dict[str, float]:
+        """Return {symbol: total_stop_qty} for all open sell-side stop orders.
+
+        Uses a flat (nested=False) order query so held bracket legs show up as
+        individual orders. This can be mocked in tests and used by callers
+        to check if a position is already protected before attempting recovery.
+        """
         flat = self._read(
             "open orders (flat)",
             lambda: self._trading.get_orders(self._open_orders_request(nested=False)),
@@ -629,12 +643,7 @@ class Broker:
         for o in flat:
             if _enum_val(o.side) == "sell" and o.stop_price is not None:
                 stop_qty[o.symbol] = stop_qty.get(o.symbol, 0.0) + float(o.qty or 0)
-
-        return sorted(
-            s
-            for s, q in broker_positions.items()
-            if q > 0 and stop_qty.get(s, 0.0) < q - qty_tolerance
-        )
+        return stop_qty
 
     def reconcile(
         self,

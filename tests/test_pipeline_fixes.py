@@ -265,6 +265,8 @@ def test_missing_stop_recovery_and_emergency_close(tmp_path: Path, monkeypatch: 
         {"positions": {"AAPL": 10.0}, "open_orders": [], "unprotected_positions": []},
         {"positions": {"AAPL": 10.0}, "open_orders": [], "unprotected_positions": []},
     ])
+    # No existing stop legs initially
+    bot.broker.get_existing_stop_quantities = MagicMock(return_value={})
     bot.broker.submit_stop_order = MagicMock()
     assert bot._protection_check() is True
     bot.broker.submit_stop_order.assert_called_once()
@@ -273,10 +275,33 @@ def test_missing_stop_recovery_and_emergency_close(tmp_path: Path, monkeypatch: 
     bot.broker.reconcile = MagicMock(return_value={
         "positions": {"AAPL": 10.0}, "open_orders": [], "unprotected_positions": ["AAPL"]
     })
+    bot.broker.get_existing_stop_quantities = MagicMock(return_value={})
     bot.broker.submit_stop_order = MagicMock(side_effect=RuntimeError("insufficient qty"))
     bot.broker.close_position = MagicMock()
     assert bot._protection_check() is False
     bot.broker.close_position.assert_called_once_with("AAPL")
+
+    bot.store.close()
+
+
+def test_recovery_skips_when_bracket_stop_exists(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that recovery skips submitting a new stop when bracket stop leg already exists."""
+    bot = _make_bot(tmp_path, monkeypatch)
+    cid = bot.store.insert_cycle("paper", bot.settings.config_hash, True, False, False)
+    bot.store.insert_order(cid, "MSFT", "BUY", "limit", 5, 300.0, 285.0, 330.0, "coid-2", "filled")
+    bot._save_known_positions({"MSFT": 5.0})
+
+    # Reconcile: 1) initial check, 2) recheck after recovery, 3) final verification
+    bot.broker.reconcile = MagicMock(side_effect=[
+        {"positions": {"MSFT": 5.0}, "open_orders": [], "unprotected_positions": ["MSFT"]},
+        {"positions": {"MSFT": 5.0}, "open_orders": [], "unprotected_positions": []},
+        {"positions": {"MSFT": 5.0}, "open_orders": [], "unprotected_positions": []},
+    ])
+    bot.broker.get_existing_stop_quantities = MagicMock(return_value={"MSFT": 5.0})
+    bot.broker.submit_stop_order = MagicMock()
+
+    assert bot._protection_check() is True
+    bot.broker.submit_stop_order.assert_not_called()  # Should NOT try to submit new stop
     bot.store.close()
 
 

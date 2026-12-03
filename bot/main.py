@@ -351,10 +351,19 @@ class TradingBot:
         if not unprotected:
             return True
 
+        # Check for existing stop legs (including bracket stop legs) before attempting recovery
+        existing_stop_qty = self.broker.get_existing_stop_quantities()
+
         recovered: list[str] = []
         closed_emergency: list[str] = []
         for sym in unprotected:
             qty = float(rec.get("positions", {}).get(sym, 0.0))
+            # If a bracket stop leg already covers this position, skip recovery
+            if existing_stop_qty.get(sym, 0.0) >= qty - 1e-6:
+                logger.info("Position %s already protected by existing stop leg (qty=%s)", sym, existing_stop_qty.get(sym))
+                recovered.append(sym)
+                continue
+
             stop_price = self.store.get_latest_stop_for_symbol(sym)
             if stop_price is not None and qty > 0:
                 coid = f"{self.cfg['mode']}-rec-{int(time.time())}-{sym}-stop-{self.session_id}"
