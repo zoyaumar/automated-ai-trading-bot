@@ -614,8 +614,6 @@ class TradingBot:
             approvals=stats["approvals"],
             rejections=stats["rejections"],
             top_rejection_reasons=stats["top_rejection_reasons"],
-            ai_cost=stats["ai_cost"],
-            config_hash=self.settings.config_hash,
         )
         if sent:
             self.store.set_state("last_summary_date", today_str)
