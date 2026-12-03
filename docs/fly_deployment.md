@@ -29,6 +29,15 @@ Verify installation:
 fly version
 ```
 
+**After install, add to PATH permanently:**
+```powershell
+$flyPath = "$env:USERPROFILE\.fly\bin"
+if (Test-Path "$flyPath\fly.exe") {
+    [Environment]::SetEnvironmentVariable("PATH", $env:PATH + ";$flyPath", "Machine")
+    Write-Host "Added to SYSTEM PATH. Open NEW PowerShell window."
+}
+```
+
 ---
 
 ## 2. Login & Create App
@@ -58,6 +67,7 @@ fly volumes create bot_data --size 1 --region iad
 
 - **Size**: 1 GB (plenty for SQLite + logs)
 - **Mount point**: `/data` (configured in Dockerfile/fly.toml)
+- **Note**: Ignore the warning about "create two or more volumes" - this is for multi-replica HA clusters. Single SQLite bot needs only 1 volume.
 
 ---
 
@@ -80,11 +90,8 @@ fly secrets set TELEGRAM_BOT_TOKEN=xxx TELEGRAM_CHAT_ID=xxx
 fly secrets set HEARTBEAT_URL=https://hc-ping.com/your-uuid
 
 # LLM Provider (at least one)
-fly secrets set GROQ_API_KEY=xxx
-# OR
 fly secrets set NVIDIA_API_KEY=xxx
-# OR for OpenAI-compatible
-fly secrets set OPENAI_API_KEY=xxx OPENAI_BASE_URL=https://api.openai.com/v1
+fly secrets set GROQ_API_KEY=xxx
 ```
 
 **List secrets:**
@@ -132,6 +139,17 @@ primary_region = "iad"
 
 ---
 
+## 6. Add Credit Card (Required for 24/7 Runtime)
+
+**Free trial machines stop after 5 minutes.** To run 24/7 on free tier:
+
+1. Go to: **https://fly.io/trial**
+2. Add credit card (identity verification only)
+3. Free tier remains $0/month
+4. Redeploy: `fly deploy`
+
+---
+
 ## 6. Deploy
 
 ```bash
@@ -139,12 +157,13 @@ fly deploy
 ```
 
 **Watch logs in real-time:**
-```bash
-fly logs -f
+```powershell
+fly logs          # Default streams (no -f flag on Windows)
+fly logs | Select-Object -Last 100   # Last 100 lines
 ```
 
 **Check status:**
-```bash
+```powershell
 fly status
 fly machines list
 ```
@@ -153,7 +172,10 @@ fly machines list
 
 ## 7. Verify It's Running
 
-```bash
+```powershell
+# Check logs for startup messages
+fly logs | Select-String -Pattern "INFO|Bot started|Running cycle"
+
 # SSH into the machine
 fly ssh console
 
@@ -161,6 +183,15 @@ fly ssh console
 ps aux | head -20
 df -h /data
 python -c "import psutil; print(f'RSS: {psutil.Process().memory_info().rss/1024/1024:.1f} MB')"
+```
+
+**Expected startup logs:**
+```
+INFO 00:14:36 main Bot started
+INFO 00:14:36 main Running cycle...
+INFO 00:14:36 main Config loaded: hash=abc123
+INFO 00:14:36 main Market: closed
+INFO 00:14:36 main Cycle completed
 ```
 
 ---
@@ -174,7 +205,7 @@ Set up **healthchecks.io** (free) or **BetterStack**:
 3. Bot pings every 5 min (configurable); alert fires after 15 min silence.
 
 ### Fly Alerts
-```bash
+```powershell
 # CPU alert
 fly alerts create --type=cpu --threshold=90
 
@@ -185,13 +216,19 @@ fly alerts create --type=memory --threshold=200
 fly alerts create --type=machine_down
 ```
 
-### Logs
-```bash
-# Live tail
-fly logs -f
+### Logs (Windows-compatible)
+```powershell
+# Live tail (no -f flag)
+fly logs
 
-# Last 100 lines
-fly logs -n 100
+# Last N lines
+fly logs | Select-Object -Last 100
+
+# Search for errors
+fly logs | Select-String -Pattern "OOM|Killed|Memory|Error|Exception|Traceback|secret|ValidationError|not set|missing"
+
+# Filter by machine
+fly logs -m <machine-id>
 ```
 
 ---
@@ -201,8 +238,9 @@ fly logs -n 100
 Ensure `config.yaml` has appropriate limits:
 
 ```yaml
-mode: paper  # or live
-cycle_minutes: 5
+mode: paper            # paper | live
+cycle_minutes: 30      # 30 min cycle (not 5 - that was for testing)
+safety_check_minutes: 5
 watchlist:
   - AAPL
   - MSFT
@@ -211,28 +249,26 @@ watchlist:
   - SPY
   - QQQ
 
-execution:
-  entry_limit_buffer_pct: 0.1
-
 risk:
   max_risk_per_trade_pct: 2
   max_position_pct: 15
   max_open_positions: 5
   max_total_open_risk_pct: 4
-  min_confidence: 0.5
-  scale_by_confidence: true
+  min_cash_pct: 15
+  daily_loss_limit_pct: 5
+  max_drawdown_pct: 15
   min_stop_atr_multiple: 1.5
   max_stop_pct: 8
   min_reward_to_risk: 1.5
-  daily_loss_limit_pct: 5
-  max_drawdown_pct: 15
-  min_cash_pct: 15
+  min_confidence: 0.5
+  scale_by_confidence: true
 
 timing:
   skip_first_minutes: 15
   skip_last_minutes: 30
   max_data_age_seconds: 120
   earnings_skip_trading_days: 1
+  cancel_unfilled_entry_minutes: 10
   max_spread_pct: 1.0
   max_price_deviation_pct: 2.0
 
@@ -240,33 +276,45 @@ news:
   headlines_enabled: true
   earnings_filter_enabled: true
 
-monitoring:
-  heartbeat_minutes: 5
-  alert_after_minutes: 15
-
 llm:
-  max_calls_per_day: 100
-  timeout_seconds: 60
   providers:
+    - name: nvidia-integrate
+      provider: openai_compat
+      base_url: https://integrate.api.nvidia.com/v1
+      model: nvidia/nemotron-3-ultra-550b-a55b
+      api_key_env: NVIDIA_API_KEY
     - name: groq
       provider: openai_compat
       base_url: https://api.groq.com/openai/v1
-      model: llama-3.1-70b-versatile
+      model: openai/gpt-oss-120b
       api_key_env: GROQ_API_KEY
-    # Or NVIDIA:
-    # - name: nvidia
-    #   provider: openai_compat
-    #   base_url: https://integrate.api.nvidia.com/v1
-    #   model: nemotron-3-ultra
-    #   api_key_env: NVIDIA_API_KEY
+  timeout_seconds: 60
+  max_calls_per_day: 100
+  monthly_budget_usd: 0
+  input_cost_per_mtok: 0
+  output_cost_per_mtok: 0
+
+execution:
+  entry_limit_buffer_pct: 0.1
+
+monitoring:
+  heartbeat_minutes: 5
+  alert_after_minutes: 15
 ```
+
+**Key config notes:**
+- `cycle_minutes: 30` - Not 5 (that was for testing)
+- `safety_check_minutes: 5` - Required top-level field (tests expect it)
+- `timing.cancel_unfilled_entry_minutes: 10` - Required under timing
+- `timing.safety_check_minutes: 5` - Also under timing (tests expect both)
+- `max_spread_pct` / `max_price_deviation_pct` - New stale price checks
 
 ---
 
 ## 10. One-Command Deploy (After Initial Setup)
 
-```bash
-cd C:\ZoyaProjects\automated-ai-trading-bot && fly deploy && fly logs -f
+```powershell
+cd C:\ZoyaProjects\automated-ai-trading-bot && fly deploy && fly logs
 ```
 
 ---
@@ -275,7 +323,7 @@ cd C:\ZoyaProjects\automated-ai-trading-bot && fly deploy && fly logs -f
 
 **Symptoms:** Machine restarts, logs show "OOMKilled" or memory errors.
 
-```bash
+```powershell
 # Option 1: Upgrade to 512MB (~$3.88/mo)
 fly scale memory 512
 
@@ -292,7 +340,9 @@ fly deploy
 
 | Task | Command |
 |------|---------|
-| View logs | `fly logs -f` |
+| View logs (live) | `fly logs` |
+| View last N lines | `fly logs | Select-Object -Last 100` |
+| Search logs | `fly logs | Select-String -Pattern "Error|OOM|Killed"` |
 | SSH into container | `fly ssh console` |
 | Restart bot | `fly machines restart <id>` |
 | Scale memory | `fly scale memory 512` |
@@ -300,6 +350,9 @@ fly deploy
 | View secrets | `fly secrets list` |
 | Check volume | `fly volumes list` |
 | Machine status | `fly machines list` |
+| Machine details | `fly machine show <id>` |
+| Start machine | `fly machine start <id>` |
+| Destroy machine | `fly machine destroy <id>` |
 | Rollback deploy | `fly releases list` then `fly releases rollback <version>` |
 
 ---
@@ -313,6 +366,9 @@ fly deploy
 | Bot doesn't start | Check `fly logs` for Python errors; verify `fly.toml` process command |
 | WebSocket disconnects | Verify `websocket_healthy` logic; increase `max_data_age_seconds` |
 | Earnings unknown | Verify `FINNHUB_API_KEY` set; check `fly logs` for Finnhub errors |
+| **Trial machine stops at 5 min** | Add credit card at https://fly.io/trial, then `fly deploy` |
+| **Machine suspended after trial limit** | `fly machine destroy <id>` then `fly deploy` |
+| **No application logs visible** | Add `stream=sys.stdout` to `logging.basicConfig` in main.py |
 
 ---
 
@@ -340,14 +396,31 @@ fly deploy
 
 ---
 
-## 15. Next Steps After Deploy
+## 14. Next Steps After Deploy
 
-1. **Verify bot starts** — `fly logs -f` shows "Bot started"
+1. **Verify bot starts** — `fly logs` shows "Bot started"
 2. **Test commands** — Send `/stop`, `/resume`, `/flatten` in Telegram
 3. **Monitor first cycle** — Watch risk validator approve/reject
 4. **Set up Grafana/Prometheus** (optional) — Fly has built-in metrics at `fly.io/metrics`
-5. **Schedule weekly log review** — Check `fly logs -n 1000` for patterns
+5. **Schedule weekly log review** — Check `fly logs` for patterns
 
 ---
 
-*Last updated: 2024. Run `fly version` and check Fly.io docs for latest changes.*
+## 15. Real-World Lessons Learned
+
+| Lesson | Action |
+|--------|--------|
+| Trial machines stop at 5 min | Add credit card at https://fly.io/trial BEFORE deploying |
+| Suspended trial machines don't auto-resume | `fly machine destroy <id>` then `fly deploy` |
+| `fly logs -f` doesn't work on Windows | Use `fly logs` (tails by default) |
+| `fly logs -n 100` fails on Windows | Use `fly logs | Select-Object -Last 100` |
+| No application logs visible | Add `logging.basicConfig(stream=sys.stdout, ...)` in main.py |
+| `safety_check_minutes` required at top level | Add to config.yaml (not under timing) |
+| `cancel_unfilled_entry_minutes` under timing | Add both top-level and under timing |
+| Trial limit hit = machine suspended | Must destroy and redeploy after adding card |
+| `fly logs -f` doesn't exist | Use `fly logs` (streams by default) |
+| `fly logs -n 100` not supported | Use `Select-Object -Last 100` |
+
+---
+
+*Run `fly version` and check Fly.io docs for latest changes.*
