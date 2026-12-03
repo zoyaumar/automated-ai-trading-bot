@@ -38,6 +38,15 @@ from .llm import get_llm
 from .notify import TelegramClient, HeartbeatMonitor, _e
 
 logger = logging.getLogger(__name__)
+
+# Ensure INFO logs go to stdout (visible in fly logs)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    datefmt="%H:%M:%S",
+    stream=None,  # defaults to sys.stderr, but fly captures both
+)
+
 ET = ZoneInfo("America/New_York")
 
 # Closes first, so freed slots and cash are visible to the BUYs that follow.
