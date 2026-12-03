@@ -963,6 +963,30 @@ class TradingBot:
             if remaining:
                 text += f" Still showing open: {', '.join(remaining)}."
             self._send_alert("FLATTEN", text)
+        elif name == "/positions":
+            # Read-only command - safe, no state changes
+            acct = self._account_snapshot()
+            if not acct.positions:
+                self.notify.send_message("No open positions")
+            else:
+                lines = ["<b>Open Positions:</b>"]
+                for sym, pos in acct.positions.items():
+                    qty = pos.get('qty', 0)
+                    avg = pos.get('avg_entry_price', 0)
+                    mv = pos.get('market_value', 0)
+                    if qty > 0 and avg > 0:
+                        pnl = mv - qty * avg
+                        pnl_pct = (pnl / (qty * avg)) * 100
+                    else:
+                        pnl = 0
+                        pnl_pct = 0
+                    lines.append(
+                        f"{sym}: {qty} shares @ \${avg:.2f} | "
+                        f"Market: \${mv:.2f} | P&L: \${pnl:+.2f} ({pnl_pct:+.1f}%)"
+                    )
+                lines.append(f"\nTotal Equity: \${acct.equity:,.2f}")
+                lines.append(f"Buying Power: \${acct.buying_power:,.2f}")
+                self.notify.send_message("\n".join(lines))
         else:
             self.notify.send_message(f"Unknown command: {_e(name)}")
 
