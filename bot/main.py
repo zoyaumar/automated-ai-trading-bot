@@ -345,6 +345,49 @@ class TradingBot:
             self._save_known_positions(broker_positions)
         return True
 
+    def _confirm_protected_or_closed(
+        self, sym: str, qty: float, already_protected: set[str]
+    ) -> bool:
+        """Recheck broker after a stop-submit error; return True if safe to skip close."""
+        try:
+            fresh_stops = self.broker.get_existing_stop_quantities()
+            if fresh_stops.get(sym, 0.0) >= qty - 1e-6:
+                logger.info(
+                    "Position %s now covered by existing stop leg after submit failure (qty=%s)",
+                    sym,
+                    fresh_stops.get(sym),
+                )
+                already_protected.add(sym)
+                return True
+            fresh_rec = self.broker.reconcile()
+            fresh_qty = float((fresh_rec.get("positions") or {}).get(sym, 0.0))
+            if fresh_qty <= 0:
+                logger.info("Position %s closed before stop recovery; skipping emergency close", sym)
+                return True
+            if sym not in (fresh_rec.get("unprotected_positions") or []):
+                logger.info("Position %s confirmed protected on recheck after submit failure", sym)
+                already_protected.add(sym)
+                return True
+        except Exception:
+            logger.exception("Recheck after stop submit failure errored for %s", sym)
+        return False
+
+    def _emergency_close_unprotected(
+        self, sym: str, closed_emergency: list[str], context: str
+    ) -> bool:
+        """Close an unprotected position; alert and return False if closing fails."""
+        try:
+            self.broker.close_position(sym)
+            closed_emergency.append(sym)
+            return True
+        except Exception as exc:
+            logger.exception("%s for %s: %s", context, sym, exc)
+            self._send_alert(
+                "Emergency Close Failed",
+                f"{sym}: unprotected and close failed ({type(exc).__name__})",
+            )
+            return False
+
     def _recover_unprotected_positions(self, rec: dict) -> bool:
         """Re-submit missing stops from DB records; close position if recovery fails."""
         unprotected = list(rec.get("unprotected_positions") or [])
@@ -354,54 +397,58 @@ class TradingBot:
         # Check for existing stop legs (including bracket stop legs) before attempting recovery
         existing_stop_qty = self.broker.get_existing_stop_quantities()
 
-        recovered: list[str] = []
+        already_protected: set[str] = set()
+        submitted_stops: list[str] = []
         closed_emergency: list[str] = []
+        close_failed = False
+
         for sym in unprotected:
             qty = float(rec.get("positions", {}).get(sym, 0.0))
+            if qty <= 0:
+                continue
+
             # If a bracket stop leg already covers this position, skip recovery
             if existing_stop_qty.get(sym, 0.0) >= qty - 1e-6:
-                logger.info("Position %s already protected by existing stop leg (qty=%s)", sym, existing_stop_qty.get(sym))
-                recovered.append(sym)
+                logger.info(
+                    "Position %s already protected by existing stop leg (qty=%s)",
+                    sym,
+                    existing_stop_qty.get(sym),
+                )
+                already_protected.add(sym)
                 continue
 
             stop_price = self.store.get_latest_stop_for_symbol(sym)
-            if stop_price is not None and qty > 0:
+            if stop_price is not None:
                 coid = f"{self.cfg['mode']}-rec-{int(time.time())}-{sym}-stop-{self.session_id}"
                 try:
                     self.broker.submit_stop_order(
                         symbol=sym, qty=qty, stop_price=stop_price, client_order_id=coid,
                     )
-                    recovered.append(sym)
+                    submitted_stops.append(sym)
                     continue
                 except Exception as exc:
-                    logger.exception("Failed to re-submit stop for %s: %s", sym, exc)
+                    logger.warning("Failed to re-submit stop for %s: %s", sym, exc)
+                    if self._confirm_protected_or_closed(sym, qty, already_protected):
+                        continue
 
-            # Fail closed: close unprotected position if we can't protect it.
-            try:
-                self.broker.close_position(sym)
-                closed_emergency.append(sym)
-            except Exception as exc:
-                logger.exception("Emergency close failed for %s: %s", sym, exc)
-                self._send_alert(
-                    "Emergency Close Failed",
-                    f"{sym}: unprotected and close failed ({type(exc).__name__})",
-                )
+            if not self._emergency_close_unprotected(sym, closed_emergency, "Emergency close failed"):
+                close_failed = True
 
-        if recovered:
+        recheck: dict | None = None
+        if submitted_stops:
             recheck = self.broker.reconcile()
-            still_bad = set(recheck.get("unprotected_positions") or [])
-            ok_recovered = [s for s in recovered if s not in still_bad]
+            still_bad = set(recheck.get("unprotected_positions") or []) & set(submitted_stops)
+            ok_recovered = [s for s in submitted_stops if s not in still_bad]
             if ok_recovered:
                 self._send_alert(
                     "Stop Re-submitted",
                     f"Re-submitted protective stop(s) for: {', '.join(ok_recovered)}",
                 )
             for sym in sorted(still_bad):
-                try:
-                    self.broker.close_position(sym)
-                    closed_emergency.append(sym)
-                except Exception as exc:
-                    logger.exception("Emergency close after verify failed for %s: %s", sym, exc)
+                if not self._emergency_close_unprotected(
+                    sym, closed_emergency, "Emergency close after verify failed"
+                ):
+                    close_failed = True
 
         if closed_emergency:
             self._send_alert(
@@ -410,14 +457,32 @@ class TradingBot:
             )
             return False
 
-        # Re-verify full coverage before returning True.
-        final_rec = self.broker.reconcile()
-        if final_rec.get("unprotected_positions"):
-            self._send_alert(
-                "Missing Stop",
-                f"No live stop covering full size: {', '.join(final_rec['unprotected_positions'])}",
-            )
+        if close_failed:
             return False
+
+        # Re-verify full coverage before returning True.
+        final_rec = recheck if recheck is not None else self.broker.reconcile()
+        final_unprotected = list(final_rec.get("unprotected_positions") or [])
+        if final_unprotected:
+            # For symbols seen with an existing bracket stop leg earlier, confirm directly
+            # with flat stop orders before failing, in case reconcile() saw a transient lag;
+            # never ignore a symbol if its stop actually disappeared or position grew.
+            final_stops = self.broker.get_existing_stop_quantities()
+            final_positions = final_rec.get("positions") or {}
+            still_unprotected = [
+                sym
+                for sym in final_unprotected
+                if not (
+                    sym in already_protected
+                    and final_stops.get(sym, 0.0) >= float(final_positions.get(sym, 0.0)) - 1e-6
+                )
+            ]
+            if still_unprotected:
+                self._send_alert(
+                    "Missing Stop",
+                    f"No live stop covering full size: {', '.join(sorted(still_unprotected))}",
+                )
+                return False
         return True
 
     def _protection_check(self) -> bool:
@@ -461,7 +526,8 @@ class TradingBot:
 
             raw_status = getattr(order, "status", None)
             status = str(getattr(raw_status, "value", raw_status) or "").lower()
-            if status == "filled":
+            partial_fill_qty = float(getattr(order, "filled_qty", None) or 0.0)
+            if status == "filled" or (status in ("canceled", "expired") and partial_fill_qty > 0):
                 filled_at_obj = getattr(order, "filled_at", None)
                 filled_at = (
                     filled_at_obj.isoformat()
@@ -536,7 +602,8 @@ class TradingBot:
             if age_seconds >= cancel_mins * 60:
                 try:
                     self.broker.cancel_order(order["id"])
-                    self._mark_cancelled(order)
+                    if float(order.get("filled_qty") or 0.0) <= 0:
+                        self._mark_cancelled(order)
                     cancelled += 1
                     self._send_alert(
                         "Entry Timeout",

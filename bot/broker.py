@@ -49,6 +49,7 @@ DEAD_ORDER_STATUSES = {"canceled", "expired", "rejected"}
 CANCEL_POLL_ATTEMPTS = 10
 CANCEL_POLL_INTERVAL = 0.3
 UNPROTECTED_RECHECK_DELAY = 1.0
+UNPROTECTED_RECHECK_ATTEMPTS = 2
 
 T = TypeVar("T")
 
@@ -641,8 +642,13 @@ class Broker:
         )
         stop_qty: dict[str, float] = {}
         for o in flat:
-            if _enum_val(o.side) == "sell" and o.stop_price is not None:
-                stop_qty[o.symbol] = stop_qty.get(o.symbol, 0.0) + float(o.qty or 0)
+            status = str(_enum_val(getattr(o, "status", "")) or "").lower()
+            if status in DEAD_ORDER_STATUSES or status == "filled":
+                continue
+            if str(_enum_val(o.side) or "").lower() == "sell" and o.stop_price is not None:
+                remaining = max(0.0, float(o.qty or 0) - float(getattr(o, "filled_qty", 0) or 0))
+                if remaining > 0:
+                    stop_qty[o.symbol] = stop_qty.get(o.symbol, 0.0) + remaining
         return stop_qty
 
     def reconcile(
@@ -658,15 +664,18 @@ class Broker:
         Raises on API failure rather than returning a partial result, so a caller
         can never mistake an outage for "no positions".
 
-        If any position looks unprotected, the snapshot is re-taken once after a
-        short delay before reporting it, since a fill in flight can briefly look
-        like a position with no stop.
+        If any position looks unprotected, the snapshot is re-taken up to
+        UNPROTECTED_RECHECK_ATTEMPTS times after short delays before reporting it,
+        since a fill in flight or bracket leg activation can briefly look like a
+        position with no stop.
         """
         acct = self.get_account()
         broker_positions = {s: p["qty"] for s, p in acct.positions.items()}
         unprotected = self._find_unprotected(broker_positions, qty_tolerance)
 
-        if unprotected:
+        for _ in range(UNPROTECTED_RECHECK_ATTEMPTS):
+            if not unprotected:
+                break
             time.sleep(UNPROTECTED_RECHECK_DELAY)
             acct = self.get_account()
             broker_positions = {s: p["qty"] for s, p in acct.positions.items()}
