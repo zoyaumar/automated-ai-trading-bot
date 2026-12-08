@@ -690,21 +690,29 @@ class TradingBot:
     def _run_safety_checks(self) -> None:
         """Run periodic safety checks (orders, stale entries, drawdown, stops)."""
         clock = self.broker.get_clock()
+        logger.debug("Safety check: market_open=%s", clock.is_open)
         self._sync_orders()
         if not clock.is_open:
             self._maybe_send_daily_summary(clock)
             return
 
+        logger.debug("Safety check: running stale entry cancel, drawdown check, protection check")
         self._cancel_stale_entry_orders()
         acct = self._account_snapshot()
         self._check_drawdown_halt(acct)
         if not self.paused and not self.drawdown_suspended:
+            logger.debug("Safety check: running protection check (paused=%s, drawdown_suspended=%s)", 
+                        self.paused, self.drawdown_suspended)
             if not self._protection_check():
+                logger.warning("Safety check: protection check failed, pausing bot")
                 self._set_paused(True)
                 self._send_alert(
                     "Paused",
                     "Safety check detected an issue. Bot paused; send /resume once resolved.",
                 )
+        else:
+            logger.debug("Safety check: skipped protection check (paused=%s, drawdown_suspended=%s)", 
+                        self.paused, self.drawdown_suspended)
 
     # --- LLM with retry + provider fallback ---
 
@@ -784,6 +792,7 @@ class TradingBot:
         clock = self.broker.get_clock()
         self._sync_orders()
         if not clock.is_open:
+            logger.info("Cycle start: market closed - sending daily summary if needed")
             self._maybe_send_daily_summary(clock)
             return
 
@@ -794,16 +803,24 @@ class TradingBot:
             paused=self.paused,
             drawdown_suspended=self.drawdown_suspended,
         )
+        logger.info("Cycle %d start: mode=%s, paused=%s, drawdown_suspended=%s",
+                    cycle_id, self.cfg["mode"], self.paused, self.drawdown_suspended)
 
         self._cancel_stale_entry_orders()
         account = self._account_snapshot()
+        logger.info("Cycle %d: account equity=%.2f, cash=%.2f, buying_power=%.2f, positions=%s",
+                    cycle_id, account.equity, account.cash, account.buying_power,
+                    list(account.positions.keys()))
         self._check_drawdown_halt(account)
         if self.paused or self.drawdown_suspended:
+            logger.info("Cycle %d: paused=%s or drawdown_suspended=%s, skipping", 
+                        cycle_id, self.paused, self.drawdown_suspended)
             self.store.update_cycle(cycle_id, paused=self.paused,
                                     drawdown_suspended=self.drawdown_suspended)
             return
 
         if not self._protection_check():
+            logger.warning("Cycle %d: protection check failed, pausing", cycle_id)
             self._set_paused(True)
             self._send_alert(
                 "Paused", "New entries paused until stops are fixed. Send /resume afterwards."
@@ -820,6 +837,8 @@ class TradingBot:
                 indicators[sym] = self.data.get_indicators(sym)
             except ValueError as exc:
                 logger.warning("No usable indicators for %s: %s", sym, exc)
+
+        logger.info("Cycle %d: fetched indicators for %s", cycle_id, list(indicators.keys()))
 
         # Held positions stay proposable (CLOSE) even if they left the watchlist.
         prompt_tickers = sorted(set(indicators) | set(account.positions))
@@ -873,13 +892,16 @@ class TradingBot:
 
         parsed = self._propose_with_fallback(cycle_id, prompt_text, prompt_tickers)
         if parsed is None:
+            logger.warning("Cycle %d: LLM proposal failed (all providers exhausted)", cycle_id)
             self.store.update_cycle(cycle_id)
             return
         if parsed.errors:
-            logger.warning("LLM proposal errors: %s", "; ".join(parsed.errors))
+            logger.warning("Cycle %d: LLM proposal errors: %s", cycle_id, "; ".join(parsed.errors))
         if parsed.missing_tickers:
-            logger.info("No valid proposal for: %s (positions unchanged)",
-                        ", ".join(parsed.missing_tickers))
+            logger.info("Cycle %d: No valid proposal for: %s", cycle_id, ", ".join(parsed.missing_tickers))
+
+        logger.info("Cycle %d: LLM proposed actions: %s", cycle_id, 
+                    [(p.ticker, p.action, p.stop_loss_pct, p.take_profit_pct) for p in parsed.proposals])
 
         # The LLM call can take a minute; refresh the clock before validating.
         clock = self.broker.get_clock()
@@ -919,18 +941,33 @@ class TradingBot:
                 config_hash=self.settings.config_hash,
             )
             if not decision.approved:
+                logger.info("Cycle %d: %s %s REJECTED: %s", cycle_id, proposal.action, proposal.ticker, 
+                            "; ".join(decision.reasons or []))
                 continue
+
+            # Log approval - HOLD actions don't have numeric trade details
+            if proposal.action == "HOLD":
+                logger.info("Cycle %d: %s %s APPROVED", cycle_id, proposal.action, proposal.ticker)
+            else:
+                logger.info("Cycle %d: %s %s APPROVED: shares=%.4f, entry=%.4f, stop=%.4f, target=%.4f",
+                            cycle_id, proposal.action, proposal.ticker,
+                            decision.shares, decision.entry, decision.stop, decision.target)
 
             # Re-read the account after every executed order, so the next proposal
             # sees the new pending order / closed position.
             if proposal.action == "CLOSE":
+                logger.info("Cycle %d: Executing CLOSE for %s", cycle_id, proposal.ticker)
                 if self._execute_close(proposal.ticker):
                     account = self._account_snapshot()
             elif (proposal.action == "BUY" and decision.shares and decision.entry
                     and decision.stop and decision.target):
+                logger.info("Cycle %d: Executing BUY for %s", cycle_id, proposal.ticker)
                 if self._execute_buy(cycle_id, proposal.ticker, decision):
                     account = self._account_snapshot()
 
+        logger.info("Cycle %d end: equity=%.2f, cash=%.2f, buying_power=%.2f, positions=%s",
+                    cycle_id, account.equity, account.cash, account.buying_power,
+                    list(account.positions.keys()))
         self.store.insert_equity_snapshot(
             equity=account.equity,
             cash=account.cash,
