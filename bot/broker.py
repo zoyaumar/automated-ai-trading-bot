@@ -154,10 +154,13 @@ class Broker:
             raise
 
     def _open_orders_request(
-        self, symbol: str | None = None, nested: bool = True
+        self,
+        symbol: str | None = None,
+        nested: bool = True,
+        status: QueryOrderStatus = QueryOrderStatus.OPEN,
     ) -> GetOrdersRequest:
         return GetOrdersRequest(
-            status=QueryOrderStatus.OPEN,
+            status=status,
             nested=nested,
             limit=500,
             symbols=[symbol] if symbol else None,
@@ -632,13 +635,16 @@ class Broker:
     def get_existing_stop_quantities(self) -> dict[str, float]:
         """Return {symbol: total_stop_qty} for all open sell-side stop orders.
 
-        Uses a flat (nested=False) order query so held bracket legs show up as
-        individual orders. This can be mocked in tests and used by callers
-        to check if a position is already protected before attempting recovery.
+        Uses a flat (nested=False) order query with status=ALL so held bracket legs
+        (which have status "held", not "open") show up as individual orders.
+        This can be mocked in tests and used by callers to check if a position
+        is already protected before attempting recovery.
         """
         flat = self._read(
-            "open orders (flat)",
-            lambda: self._trading.get_orders(self._open_orders_request(nested=False)),
+            "open orders (flat, all statuses)",
+            lambda: self._trading.get_orders(
+                self._open_orders_request(nested=False, status=QueryOrderStatus.ALL)
+            ),
         )
         stop_qty: dict[str, float] = {}
         for o in flat:

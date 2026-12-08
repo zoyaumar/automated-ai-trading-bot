@@ -345,33 +345,6 @@ class TradingBot:
             self._save_known_positions(broker_positions)
         return True
 
-    def _confirm_protected_or_closed(
-        self, sym: str, qty: float, already_protected: set[str]
-    ) -> bool:
-        """Recheck broker after a stop-submit error; return True if safe to skip close."""
-        try:
-            fresh_stops = self.broker.get_existing_stop_quantities()
-            if fresh_stops.get(sym, 0.0) >= qty - 1e-6:
-                logger.info(
-                    "Position %s now covered by existing stop leg after submit failure (qty=%s)",
-                    sym,
-                    fresh_stops.get(sym),
-                )
-                already_protected.add(sym)
-                return True
-            fresh_rec = self.broker.reconcile()
-            fresh_qty = float((fresh_rec.get("positions") or {}).get(sym, 0.0))
-            if fresh_qty <= 0:
-                logger.info("Position %s closed before stop recovery; skipping emergency close", sym)
-                return True
-            if sym not in (fresh_rec.get("unprotected_positions") or []):
-                logger.info("Position %s confirmed protected on recheck after submit failure", sym)
-                already_protected.add(sym)
-                return True
-        except Exception:
-            logger.exception("Recheck after stop submit failure errored for %s", sym)
-        return False
-
     def _emergency_close_unprotected(
         self, sym: str, closed_emergency: list[str], context: str
     ) -> bool:
@@ -419,6 +392,14 @@ class TradingBot:
 
             stop_price = self.store.get_latest_stop_for_symbol(sym)
             if stop_price is not None:
+                # Re-check for existing stops one more time before submitting
+                # (bracket stop leg may become visible after initial check)
+                fresh_stops = self.broker.get_existing_stop_quantities()
+                if fresh_stops.get(sym, 0.0) >= qty - 1e-6:
+                    logger.info("Position %s now protected by existing stop leg (qty=%s); skipping submit", sym, fresh_stops.get(sym))
+                    already_protected.add(sym)
+                    continue
+
                 coid = f"{self.cfg['mode']}-rec-{int(time.time())}-{sym}-stop-{self.session_id}"
                 try:
                     self.broker.submit_stop_order(
@@ -427,9 +408,29 @@ class TradingBot:
                     submitted_stops.append(sym)
                     continue
                 except Exception as exc:
+                    err_msg = str(exc).lower()
                     logger.warning("Failed to re-submit stop for %s: %s", sym, exc)
-                    if self._confirm_protected_or_closed(sym, qty, already_protected):
-                        continue
+                    # If "insufficient qty", the bracket stop leg is likely holding shares.
+                    # Re-check once more with a fresh query.
+                    if "insufficient qty" in err_msg or "held_for_orders" in err_msg:
+                        fresh_stops = self.broker.get_existing_stop_quantities()
+                        if fresh_stops.get(sym, 0.0) >= qty - 1e-6:
+                            logger.info("Position %s protected by bracket stop (qty=%s) after insufficient qty error", sym, fresh_stops.get(sym))
+                            already_protected.add(sym)
+                            continue
+                    # Final fallback: check if position was closed or now protected
+                    try:
+                        fresh_rec = self.broker.reconcile()
+                        fresh_qty = float((fresh_rec.get("positions") or {}).get(sym, 0.0))
+                        if fresh_qty <= 0:
+                            logger.info("Position %s closed before stop recovery; skipping emergency close", sym)
+                            continue
+                        if sym not in (fresh_rec.get("unprotected_positions") or []):
+                            logger.info("Position %s confirmed protected on recheck after submit failure", sym)
+                            already_protected.add(sym)
+                            continue
+                    except Exception:
+                        logger.exception("Recheck after stop submit failure errored for %s", sym)
 
             if not self._emergency_close_unprotected(sym, closed_emergency, "Emergency close failed"):
                 close_failed = True
@@ -466,7 +467,8 @@ class TradingBot:
         if final_unprotected:
             # For symbols seen with an existing bracket stop leg earlier, confirm directly
             # with flat stop orders before failing, in case reconcile() saw a transient lag;
-            # never ignore a symbol if its stop actually disappeared or position grew.
+            # Safety net: re-verify symbols we thought were protected still have stops
+            # (stops could be cancelled or positions could grow after our checks).
             final_stops = self.broker.get_existing_stop_quantities()
             final_positions = final_rec.get("positions") or {}
             still_unprotected = [

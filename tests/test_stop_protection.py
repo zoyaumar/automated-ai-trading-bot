@@ -322,6 +322,11 @@ def test_protection_check_fails_closed_if_position_grows_above_existing_stop(
 def test_race_submit_stop_fails_because_bracket_leg_activated_just_in_time(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Test race: initial check misses bracket leg, but pre-submit re-check finds it.
+    
+    With the fix, we re-check get_existing_stop_quantities right before submitting.
+    If the bracket leg is now visible, we skip the submit entirely.
+    """
     bot = _make_bot(tmp_path, monkeypatch)
     cid = bot.store.insert_cycle("paper", bot.settings.config_hash, True, False, False)
     bot.store.insert_order(cid, "AAPL", "BUY", "limit", 10, 150.0, 140.0, 170.0, "coid-1", "filled")
@@ -331,13 +336,16 @@ def test_race_submit_stop_fails_because_bracket_leg_activated_just_in_time(
         {"positions": {"AAPL": 10.0}, "open_orders": [], "unprotected_positions": ["AAPL"]},
         {"positions": {"AAPL": 10.0}, "open_orders": [], "unprotected_positions": []},
     ])
-    # Initial check misses activating leg; post-submit-error check sees leg is live!
+    # Initial check misses activating leg; pre-submit re-check sees leg is live!
+    # Call sequence: 1) initial check in _recover_unprotected_positions
+    #                2) pre-submit re-check (finds leg)
     bot.broker.get_existing_stop_quantities = MagicMock(side_effect=[{}, {"AAPL": 10.0}])
     bot.broker.submit_stop_order = MagicMock(side_effect=RuntimeError("insufficient qty available for order"))
     bot.broker.close_position = MagicMock()
 
     assert bot._protection_check() is True
-    bot.broker.submit_stop_order.assert_called_once()
+    # With the fix, submit_stop_order is NOT called because pre-submit check finds the leg
+    bot.broker.submit_stop_order.assert_not_called()
     bot.broker.close_position.assert_not_called()
     bot.notify.send_alert.assert_not_called()
     bot.store.close()
@@ -346,6 +354,7 @@ def test_race_submit_stop_fails_because_bracket_leg_activated_just_in_time(
 def test_race_submit_stop_fails_because_position_already_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Test race: stop submit fails, but position is already closed so no emergency close needed."""
     bot = _make_bot(tmp_path, monkeypatch)
     cid = bot.store.insert_cycle("paper", bot.settings.config_hash, True, False, False)
     bot.store.insert_order(cid, "AAPL", "BUY", "limit", 10, 150.0, 140.0, 170.0, "coid-1", "filled")
@@ -356,7 +365,8 @@ def test_race_submit_stop_fails_because_position_already_closed(
         {"positions": {}, "open_orders": [], "unprotected_positions": []},
         {"positions": {}, "open_orders": [], "unprotected_positions": []},
     ])
-    bot.broker.get_existing_stop_quantities = MagicMock(side_effect=[{}, {}])
+    # Call sequence: 1) initial check, 2) pre-submit re-check, 3) post-error fallback reconcile
+    bot.broker.get_existing_stop_quantities = MagicMock(side_effect=[{}, {}, {}, {}])
     bot.broker.submit_stop_order = MagicMock(side_effect=RuntimeError("insufficient qty"))
     bot.broker.close_position = MagicMock()
 
