@@ -13,7 +13,7 @@ risk:
   max_risk_per_trade_pct: 2
   max_position_pct: 15
   max_open_positions: 5
-  max_total_open_risk_pct: 4
+  max_total_open_risk_pct: 12
   min_cash_pct: 15
   daily_loss_limit_pct: 5
   max_drawdown_pct: 15

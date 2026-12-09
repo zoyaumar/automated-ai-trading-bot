@@ -1100,11 +1100,11 @@ class TradingBot:
                         pnl = 0
                         pnl_pct = 0
                     lines.append(
-                        f"{sym}: {qty} shares @ \${avg:.2f} | "
-                        f"Market: \${mv:.2f} | P&L: \${pnl:+.2f} ({pnl_pct:+.1f}%)"
+                        f"{_e(sym)}: <code>{_e(f'{qty:.4f}')}</code> shares @ <code>${_e(f'{avg:.2f}')}</code> | "
+                        f"Market: <code>${_e(f'{mv:.2f}')}</code> | P&L: <code>${_e(f'{pnl:+.2f}')}</code> (<code>{_e(f'{pnl_pct:+.1f}')}%</code>)"
                     )
-                lines.append(f"\nTotal Equity: \${acct.equity:,.2f}")
-                lines.append(f"Buying Power: \${acct.buying_power:,.2f}")
+                lines.append(f"\nTotal Equity: <code>${_e(f'{acct.equity:,.2f}')}</code>")
+                lines.append(f"Buying Power: <code>${_e(f'{acct.buying_power:,.2f}')}</code>")
                 self.notify.send_message("\n".join(lines))
         else:
             self.notify.send_message(f"Unknown command: {_e(name)}")
