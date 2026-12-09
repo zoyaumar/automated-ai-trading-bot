@@ -73,15 +73,18 @@ def test_telegram_400_non_formatting_does_not_retry() -> None:
 
 def test_broker_submit_bracket_defaults_to_gtc() -> None:
     broker = Broker("k", "s", paper=True)
-    submitted_reqs = []
+    submitted_data = []
     broker._trading = MagicMock()
-    broker._trading.submit_order.side_effect = lambda r: (submitted_reqs.append(r), SimpleNamespace(client_order_id=r.client_order_id))[1]
+    # Mock _lookup_order to return None (no existing order)
+    broker._trading.get_order_by_client_id.return_value = None
+    # Mock post to capture the submitted data
+    broker._trading.post.side_effect = lambda path, data: (submitted_data.append(data), SimpleNamespace(id="test-order-id", client_order_id=data.get("client_order_id")))[1]
 
     broker.submit_bracket_order(
         symbol="AAPL", qty=5, entry_price=150.0, stop_price=140.0, target_price=170.0,
         client_order_id="paper-c1-AAPL-buy",
     )
-    assert submitted_reqs[0].time_in_force == TimeInForce.GTC
+    assert submitted_data[0]["time_in_force"] == TimeInForce.GTC
 
 
 def test_broker_submit_stop_order() -> None:

@@ -22,6 +22,7 @@ risk:
   min_reward_to_risk: 1.5
   min_confidence: 0.5
   scale_by_confidence: true
+  trailing_stop_pct: 2        # 0 = disabled, >0 = trailing stop % (e.g., 3.0)
 
 timing:
   skip_first_minutes: 15

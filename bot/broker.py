@@ -450,14 +450,22 @@ class Broker:
         target_price: float,
         client_order_id: str,
         time_in_force: TimeInForce = TimeInForce.GTC,
+        trail_percent: float | None = None,
     ) -> Any:
         """Submit a long bracket order (limit entry, stop loss, take profit).
 
         client_order_id is required. Build it deterministically (e.g. symbol +
         signal id + date) so a retry after a timeout can't create a duplicate.
+
+        If trail_percent is provided (>0), the stop loss will trail the price
+        upward by that percentage (Alpaca server-side trailing stop).
         """
         if not client_order_id:
             raise ValueError("client_order_id is required")
+
+        if trail_percent is not None:
+            if not (0 < trail_percent < 100):
+                raise ValueError(f"trail_percent must be between 0 and 100, got {trail_percent}")
 
         # Bracket orders require whole shares. Floor so we never exceed the risk budget.
         whole_qty = math.floor(qty)
@@ -475,6 +483,8 @@ class Broker:
                 f"0 < stop < entry < target, got stop={stop}, entry={entry}, target={target}"
             )
 
+        # Build request and convert to dict for manual trail_percent injection
+        # (alpaca-py StopLossRequest doesn't yet support trail_percent field)
         request = LimitOrderRequest(
             symbol=symbol,
             qty=whole_qty,
@@ -486,11 +496,47 @@ class Broker:
             stop_loss=StopLossRequest(stop_price=stop),
             take_profit=TakeProfitRequest(limit_price=target),
         )
+        data = request.to_request_fields()
+        if trail_percent is not None:
+            data["stop_loss"]["trail_percent"] = str(trail_percent)
+
+        trail_desc = f", trail {trail_percent}%" if trail_percent else ""
         description = (
             f"bracket order {symbol} BUY {whole_qty} @ {entry} "
-            f"(stop {stop}, target {target})"
+            f"(stop {stop}, target {target}{trail_desc})"
         )
-        return self._submit(request, client_order_id, description)
+
+        # Idempotent submit: check for existing order first, then POST raw dict
+        try:
+            existing = self._lookup_order(client_order_id)
+            if existing is not None:
+                status = str(_enum_val(existing.status)).lower()
+                if status not in DEAD_ORDER_STATUSES:
+                    logger.warning(
+                        "Submit of %s failed (timeout) but order %s exists at broker "
+                        "(status=%s); returning existing order",
+                        description,
+                        client_order_id,
+                        status,
+                    )
+                    return existing
+                logger.error(
+                    "Submit of %s failed (timeout) and existing order %s is %s",
+                    description,
+                    client_order_id,
+                    status,
+                )
+        except (APIError, RequestException):
+            pass  # No existing order, proceed with submit
+
+        try:
+            response = self._trading.post("/orders", data)
+        except (APIError, RequestException) as exc:
+            logger.error("Failed to submit %s (%s): %s", description, client_order_id, exc)
+            raise
+
+        logger.info("Submitted %s (%s)", description, client_order_id)
+        return response
 
     def submit_market_order(
         self,

@@ -962,7 +962,9 @@ class TradingBot:
             elif (proposal.action == "BUY" and decision.shares and decision.entry
                     and decision.stop and decision.target):
                 logger.info("Cycle %d: Executing BUY for %s", cycle_id, proposal.ticker)
-                if self._execute_buy(cycle_id, proposal.ticker, decision):
+                trail_pct = self.cfg.get("risk", {}).get("trailing_stop_pct", 0)
+                trail_pct = trail_pct if trail_pct > 0 else None
+                if self._execute_buy(cycle_id, proposal.ticker, decision, trail_percent=trail_pct):
                     account = self._account_snapshot()
 
         logger.info("Cycle %d end: equity=%.2f, cash=%.2f, buying_power=%.2f, positions=%s",
@@ -981,7 +983,7 @@ class TradingBot:
 
     # --- execution ---
 
-    def _execute_buy(self, cycle_id: int, ticker: str, decision) -> bool:
+    def _execute_buy(self, cycle_id: int, ticker: str, decision, trail_percent: float | None = None) -> bool:
         # Deterministic: a retry of the same cycle/ticker can't create a duplicate.
         # Include session_id to avoid "client_order_id must be unique" errors
         # from previous deploys/sessions (Alpaca permanently rejects duplicates).
@@ -998,6 +1000,7 @@ class TradingBot:
                 target_price=decision.target,
                 client_order_id=client_order_id,
                 time_in_force=TimeInForce.GTC,
+                trail_percent=trail_percent,
             )
         except Exception as exc:
             logger.exception("Bracket order failed for %s", ticker)
