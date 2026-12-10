@@ -40,7 +40,7 @@ timing:
   earnings_skip_trading_days: 1
   cancel_unfilled_entry_minutes: 10
   max_spread_pct: 1.0
-  max_price_deviation_pct: 2.0
+  max_price_deviation_pct: 3.0
 
 news:
   headlines_enabled: true

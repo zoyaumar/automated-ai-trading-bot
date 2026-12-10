@@ -67,6 +67,8 @@ class TimingConfig(BaseModel):
     max_data_age_seconds: int = Field(ge=0)
     cancel_unfilled_entry_minutes: int = Field(ge=0)
     earnings_skip_trading_days: int = Field(ge=0, default=1)
+    max_spread_pct: float = Field(ge=0, default=1.0)
+    max_price_deviation_pct: float = Field(ge=0, default=2.0)
 
 
 class NewsConfig(BaseModel):
