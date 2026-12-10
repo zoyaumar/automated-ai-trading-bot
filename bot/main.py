@@ -33,7 +33,7 @@ from .broker import Broker, _round_price
 from .data import DataClient, FredClient, WebSocketStream
 from .news import NewsClient
 from .prompt import build_prompt, parse_proposals
-from .risk import Proposal, AccountSnapshot, MarketSnapshot, validate
+from .risk import Proposal, AccountSnapshot, MarketSnapshot, validate, _open_risk
 from .store import Store
 from .llm import get_llm
 from .notify import TelegramClient, HeartbeatMonitor, _e
@@ -802,6 +802,30 @@ class TradingBot:
             self._send_alert("LLM Error", " | ".join(last_errors)[:500])
         return None
 
+    def _calculate_risk_budget(self, account: AccountSnapshot) -> tuple[float, float, float]:
+        """Calculate current open risk and available budget.
+        
+        Returns:
+            (open_risk_pct, available_risk_pct, max_total_open_risk_pct)
+        """
+        max_total = self.cfg.get("risk", {}).get("max_total_open_risk_pct", 20)
+        # Only pass pending BUY orders (entries) to _open_risk.
+        # Held position stops are already in account.open_orders and will be
+        # processed by _open_risk from account.open_orders directly.
+        # We only want to add risk from pending BUY entries that don't have stops yet.
+        pending = []
+        for o in account.open_orders:
+            if all(k in o for k in ("symbol", "qty", "price", "side")):
+                # Only include BUY orders (pending entries), not SELL stops
+                if o.get("side", "").lower() == "buy":
+                    stop = o.get("stop_price") or o.get("stop")
+                    if stop is not None:
+                        pending.append({**o, "stop": stop})
+        open_risk_dollars = _open_risk(account, pending)
+        open_risk_pct = (open_risk_dollars / account.equity * 100) if account.equity > 0 else 0.0
+        available_pct = max(0.0, max_total - open_risk_pct)
+        return open_risk_pct, available_pct, max_total
+
     # --- cycle ---
 
     def _run_cycle(self) -> None:
@@ -821,6 +845,9 @@ class TradingBot:
         )
         logger.info("Cycle %d start: mode=%s, paused=%s, drawdown_suspended=%s",
                     cycle_id, self.cfg["mode"], self.paused, self.drawdown_suspended)
+
+        # Reset risk retry flag for this cycle
+        self._risk_retry_done = False
 
         self._cancel_stale_entry_orders()
         account = self._account_snapshot()
@@ -887,10 +914,20 @@ class TradingBot:
             market_lines.append("VIX=unavailable")
         market_block = "\n".join(market_lines)
 
-        holdings_block = "\n".join(
-            f"{t}: {p['qty']} shares @ ${p['avg_entry_price']:.2f}"
-            for t, p in account.positions.items()
-        )
+        # Calculate risk budget for the prompt
+        open_risk_pct, available_pct, max_total_pct = self._calculate_risk_budget(account)
+        risk_budget_lines = [
+            f"PORTFOLIO RISK BUDGET: {open_risk_pct:.1f}% used / {max_total_pct:.0f}% limit",
+            f"Available for new trades: {available_pct:.1f}% (each trade risks ~2%)",
+        ]
+        if account.positions:
+            risk_budget_lines.append("Current positions (risk % = qty × (entry - stop) / equity):")
+            for t, p in account.positions.items():
+                risk_budget_lines.append(f"  {t}: {p['qty']} shares @ ${p['avg_entry_price']:.2f}")
+        else:
+            risk_budget_lines.append("No open positions.")
+        
+        holdings_block = "\n".join(risk_budget_lines)
 
         prompt_text = build_prompt(
             system_prompt=(
@@ -970,12 +1007,59 @@ class TradingBot:
                 config_hash=self.settings.config_hash,
             )
             if not decision.approved:
-                logger.info("Cycle %d: %s %s REJECTED: %s", cycle_id, proposal.action, proposal.ticker, 
-                            "; ".join(decision.reasons or []))
+                reasons = "; ".join(decision.reasons or [])
+                logger.info("Cycle %d: %s %s REJECTED: %s", cycle_id, proposal.action, proposal.ticker, reasons)
                 logger.debug("Cycle %d: REJECT details for %s: equity=%.0f, open_risk=%.1f%%, "
                             "cash=%.0f, bp=%.0f", 
                             cycle_id, proposal.ticker, account.equity, 
                             getattr(decision, 'open_risk_pct', 0), account.cash, account.buying_power)
+                
+                # Retry on "total open risk" rejection for BUY - give LLM chance to propose CLOSE + BUY swap
+                if (proposal.action == "BUY" and "total open risk" in reasons.lower() 
+                        and not getattr(self, '_risk_retry_done', False)):
+                    logger.info("Cycle %d: Risk budget full — retrying LLM with budget info for swap", cycle_id)
+                    self._risk_retry_done = True
+                    # Rebuild prompt with updated risk budget (after rejection, account unchanged)
+                    open_risk_pct, available_pct, max_total_pct = self._calculate_risk_budget(account)
+                    risk_retry_prompt = (
+                        f"{prompt_text}\n\n"
+                        f"IMPORTANT: Your BUY for {proposal.ticker} was REJECTED due to risk budget.\n"
+                        f"Current: {open_risk_pct:.1f}% used / {max_total_pct:.0f}% limit. "
+                        f"Available: {available_pct:.1f}% (each trade risks ~2%).\n"
+                        f"You may propose CLOSE for an existing position to free up risk budget, "
+                        f"then BUY for a better opportunity. Use CLOSE for positions you want to exit.\n"
+                        f"Return ONLY a valid JSON array matching the exact schema."
+                    )
+                    # Retry with same provider
+                    for prov_cfg, llm_client in self.llms:
+                        prov_name = prov_cfg["name"]
+                        model_name = prov_cfg["model"]
+                        try:
+                            retry_result = llm_client.propose(system="", user=risk_retry_prompt)
+                            self.store.insert_response(
+                                self.store.insert_prompt(cycle_id, prov_name, model_name, risk_retry_prompt),
+                                retry_result.text, retry_result.input_tokens, retry_result.output_tokens, None
+                            )
+                            logger.debug("Cycle %d: Risk retry response from %s (tokens: in=%d, out=%d)", 
+                                        cycle_id, prov_name, retry_result.input_tokens, retry_result.output_tokens)
+                            parsed_retry = parse_proposals(retry_result.text, allowed_tickers=prompt_tickers)
+                            if parsed_retry.parsed_ok:
+                                # Guard: retry must propose at least one CLOSE to free risk budget
+                                has_close = any(p.action == "CLOSE" for p in parsed_retry.proposals)
+                                if not has_close:
+                                    logger.warning("Cycle %d: Risk retry produced no CLOSE actions, skipping retry", cycle_id)
+                                else:
+                                    logger.info("Cycle %d: Risk retry successful on %s, %d proposals", cycle_id, prov_name, len(parsed_retry.proposals))
+                                    # Replace the rejected proposal with the retry result
+                                    parsed = parsed_retry
+                                    break
+                        except Exception as exc:
+                            logger.warning("Risk retry on %s failed: %s", prov_name, exc)
+                    if not parsed.parsed_ok:
+                        logger.warning("Cycle %d: Risk retry failed", cycle_id)
+                    # Re-process the cycle with new proposals
+                    continue
+                
                 continue
 
             # Log approval - HOLD/CLOSE don't have numeric trade details

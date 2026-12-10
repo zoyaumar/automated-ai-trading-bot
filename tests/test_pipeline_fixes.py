@@ -378,3 +378,180 @@ def test_daily_summary_and_audit_script(tmp_path: Path, monkeypatch: pytest.Monk
     assert report["rule_violations"] == 0
     assert report["stop_coverage_issues"] == 0
     assert report["daily_summary_ok"] is True
+
+
+# ---------------------------------------------------------------------------
+# Risk budget and retry tests
+# ---------------------------------------------------------------------------
+
+def test_calculate_risk_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test _calculate_risk_budget returns correct open risk and available budget."""
+    bot = _make_bot(tmp_path, monkeypatch)
+    
+    account = AccountSnapshot(
+        equity=100_000.0,
+        cash=50_000.0,
+        buying_power=200_000.0,
+        positions={
+            "AAPL": {"qty": 10.0, "avg_entry_price": 150.0, "market_value": 1550.0, "unrealized_pl": 50.0},
+            "MSFT": {"qty": 5.0, "avg_entry_price": 300.0, "market_value": 1600.0, "unrealized_pl": 100.0},
+        },
+        open_orders=[
+            {"symbol": "AAPL", "qty": 10.0, "price": 150.0, "stop_price": 140.0, "side": "sell"},
+            {"symbol": "MSFT", "qty": 5.0, "price": 300.0, "stop_price": 285.0, "side": "sell"},
+        ],
+        daily_start_equity=100_000.0,
+        high_water_mark=100_000.0,
+    )
+    
+    open_risk_pct, available_pct, max_total = bot._calculate_risk_budget(account)
+    
+    # Test config has max_total_open_risk_pct = 4
+    assert max_total == 4.0
+    assert open_risk_pct == pytest.approx(0.175, rel=0.01)
+    assert available_pct == pytest.approx(3.825, rel=0.01)
+
+
+def test_risk_budget_in_prompt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that risk budget info appears in the prompt."""
+    bot = _make_bot(tmp_path, monkeypatch)
+    
+    captured_prompt = {}
+    
+    def capture_prompt(cycle_id, prompt_text, tickers):
+        captured_prompt["text"] = prompt_text
+        return type('Parsed', (), {
+            "proposals": [],
+            "errors": [],
+            "missing_tickers": [],
+            "parsed_ok": True,
+            "retry_used": False
+        })()
+    
+    bot._propose_with_fallback = capture_prompt
+    
+    bot._account_snapshot = MagicMock(return_value=AccountSnapshot(
+        equity=100_000.0,
+        cash=50_000.0,
+        buying_power=200_000.0,
+        positions={"AAPL": {"qty": 10.0, "avg_entry_price": 150.0}},
+        open_orders=[
+            {"symbol": "AAPL", "qty": 10.0, "price": 150.0, "stop": 140.0, "side": "sell"},
+        ],
+        daily_start_equity=100_000.0,
+        high_water_mark=100_000.0,
+    ))
+    
+    bot._cancel_stale_entry_orders = MagicMock()
+    bot._check_drawdown_halt = MagicMock()
+    bot._protection_check = MagicMock(return_value=True)  # Skip reconcile
+    bot.data.prefetch_daily_bars = MagicMock()
+    bot.data.get_indicators = MagicMock(return_value={
+        "last_close": 150.0, "rsi": 50.0, "macd": 0.1, "atr": 3.0
+    })
+    bot.fred.get_vix = MagicMock(return_value=None)
+    bot.ws.get_quote = MagicMock(return_value={"ask_price": 150.0, "bid_price": 149.9})
+    bot.ws.quote_age_seconds = MagicMock(return_value=1.0)
+    bot.ws.is_healthy = MagicMock(return_value=True)
+    bot.news.get_earnings_within_days = MagicMock(return_value={"AAPL": None})
+    
+    clock = BrokerClock(is_open=True, minutes_since_open=60, minutes_to_close=120, next_open=None, next_close=None)
+    bot.broker.get_clock = MagicMock(return_value=clock)
+    bot.broker.get_account = MagicMock(return_value=BrokerAccount(
+        equity=100_000.0, cash=50_000.0, buying_power=200_000.0,
+        positions={"AAPL": {"qty": 10.0, "avg_entry_price": 150.0}},
+        open_orders=[{"symbol": "AAPL", "qty": 10.0, "price": 150.0, "stop": 140.0, "side": "sell"}],
+        daily_start_equity=100_000.0, high_water_mark=100_000.0,
+    ))
+    bot.broker.get_account_flat = bot.broker.get_account
+    
+    bot._run_cycle()
+    
+    prompt_text = captured_prompt.get("text", "")
+    
+    assert "PORTFOLIO RISK BUDGET" in prompt_text
+    assert "Available for new trades" in prompt_text
+    assert "AAPL" in prompt_text
+    assert "10.0 shares" in prompt_text
+    
+    bot.store.close()
+
+
+def test_risk_retry_on_total_open_risk_rejection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test that LLM retries with risk budget info when BUY rejected due to risk budget."""
+    bot = _make_bot(tmp_path, monkeypatch)
+    
+    call_count = [0]
+    primary_llm = bot.llms[0][1]
+    
+    def mock_propose(system, user):
+        call_count[0] += 1
+        if call_count[0] == 1:
+            return LLMResult(
+                text='[{"action":"BUY","ticker":"AAPL","confidence":0.7,"stop_loss_pct":4.0,"take_profit_pct":10.0,"reasoning":"good setup"}]',
+                input_tokens=10, output_tokens=10
+            )
+        else:
+            return LLMResult(
+                text='[{"action":"CLOSE","ticker":"WMT","reasoning":"free risk"},{"action":"BUY","ticker":"AAPL","confidence":0.7,"stop_loss_pct":4.0,"take_profit_pct":10.0,"reasoning":"better setup"}]',
+                input_tokens=10, output_tokens=10
+            )
+    
+    primary_llm.propose = mock_propose
+    
+    bot._account_snapshot = MagicMock(return_value=AccountSnapshot(
+        equity=100_000.0,
+        cash=10_000.0,
+        buying_power=20_000.0,
+        positions={"WMT": {"qty": 100.0, "avg_entry_price": 120.0}},
+        open_orders=[
+            {"symbol": "WMT", "qty": 100.0, "price": 120.0, "stop": 115.0, "side": "sell"},
+        ],
+        daily_start_equity=100_000.0,
+        high_water_mark=100_000.0,
+    ))
+    
+    call_count_validate = [0]
+    
+    def mock_validate(proposal, account, market, cfg):
+        from bot.risk import Decision
+        call_count_validate[0] += 1
+        if call_count_validate[0] == 1 and proposal.ticker == "AAPL" and proposal.action == "BUY":
+            return Decision(approved=False, reasons=["total open risk 22.0% > limit 20.0%"])
+        return Decision(approved=True, shares=10, entry=150.0, stop=144.0, target=165.0, reasons=None)
+    
+    from bot.risk import validate as real_validate
+    import bot.risk as risk_mod
+    risk_mod.validate = mock_validate
+    
+    bot._cancel_stale_entry_orders = MagicMock()
+    bot._check_drawdown_halt = MagicMock()
+    bot._protection_check = MagicMock(return_value=True)  # Skip reconcile
+    bot.data.prefetch_daily_bars = MagicMock()
+    bot.data.get_indicators = MagicMock(return_value={
+        "last_close": 150.0, "rsi": 50.0, "macd": 0.1, "atr": 3.0
+    })
+    bot.fred.get_vix = MagicMock(return_value=None)
+    bot.ws.get_quote = MagicMock(return_value={"ask_price": 150.0, "bid_price": 149.9})
+    bot.ws.quote_age_seconds = MagicMock(return_value=1.0)
+    bot.ws.is_healthy = MagicMock(return_value=True)
+    bot.news.get_earnings_within_days = MagicMock(return_value={"AAPL": None, "WMT": None})
+    bot._execute_close = MagicMock(return_value=True)
+    bot._execute_buy = MagicMock(return_value=True)
+    
+    clock = BrokerClock(is_open=True, minutes_since_open=60, minutes_to_close=120, next_open=None, next_close=None)
+    bot.broker.get_clock = MagicMock(return_value=clock)
+    bot.broker.get_account = MagicMock(return_value=BrokerAccount(
+        equity=100_000.0, cash=10_000.0, buying_power=20_000.0,
+        positions={"WMT": {"qty": 100.0, "avg_entry_price": 120.0}},
+        open_orders=[{"symbol": "WMT", "qty": 100.0, "price": 120.0, "stop": 115.0, "side": "sell"}],
+        daily_start_equity=100_000.0, high_water_mark=100_000.0,
+    ))
+    bot.broker.get_account_flat = bot.broker.get_account
+    
+    bot._run_cycle()
+    
+    assert call_count[0] == 2, "LLM should be called twice (initial + retry)"
+    
+    risk_mod.validate = real_validate
+    bot.store.close()
