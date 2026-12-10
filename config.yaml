@@ -2,31 +2,21 @@ mode: paper            # paper | live
 cycle_minutes: 30
 safety_check_minutes: 5
 watchlist:
-  - AAPL
   - MSFT
+  - AAPL
   - GOOGL
   - AMZN
-  - META
   - NVDA
+  - META
   - AVGO
-  - ORCL
-  - TSM
-  - QCOM
+  - JPM
   - V
   - MA
-  - JPM
-  - BAC
-  - WFC
-  - GS
   - WMT
   - COST
-  - DIS
   - XOM
-  - CVX
   - LLY
-  - PFE
-  - UNH
-  - T
+  - TSM
 
 risk:
   max_risk_per_trade_pct: 2
@@ -55,6 +45,8 @@ timing:
 news:
   headlines_enabled: true
   earnings_filter_enabled: true
+  earnings_cache_seconds: 3600      # 1 hour cache for earnings dates
+  max_earnings_cache_age_days: 7    # Allow cached date up to 7 days old
 
 llm:
   providers:

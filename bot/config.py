@@ -72,6 +72,8 @@ class TimingConfig(BaseModel):
 class NewsConfig(BaseModel):
     headlines_enabled: bool
     earnings_filter_enabled: bool
+    earnings_cache_seconds: int = Field(ge=0, default=21600)
+    max_earnings_cache_age_days: int = Field(ge=0, default=1)
 
 
 class ExecutionConfig(BaseModel):
