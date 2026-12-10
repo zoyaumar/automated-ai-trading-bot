@@ -945,10 +945,10 @@ class TradingBot:
                             "; ".join(decision.reasons or []))
                 continue
 
-            # Log approval - HOLD actions don't have numeric trade details
-            if proposal.action == "HOLD":
+            # Log approval - HOLD/CLOSE don't have numeric trade details
+            if proposal.action in ("HOLD", "CLOSE"):
                 logger.info("Cycle %d: %s %s APPROVED", cycle_id, proposal.action, proposal.ticker)
-            else:
+            else:  # BUY
                 logger.info("Cycle %d: %s %s APPROVED: shares=%.4f, entry=%.4f, stop=%.4f, target=%.4f",
                             cycle_id, proposal.action, proposal.ticker,
                             decision.shares, decision.entry, decision.stop, decision.target)
