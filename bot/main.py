@@ -40,9 +40,9 @@ from .notify import TelegramClient, HeartbeatMonitor, _e
 
 logger = logging.getLogger(__name__)
 
-# Ensure INFO logs go to stdout (visible in fly logs)
+# Ensure DEBUG logs go to stdout (visible in fly logs)
 logging.basicConfig(
-    level=logging.INFO,
+    level=logging.DEBUG,
     format="%(asctime)s %(levelname)s %(name)s %(message)s",
     datefmt="%H:%M:%S",
     stream=None,  # defaults to sys.stderr, but fly captures both
@@ -719,7 +719,7 @@ class TradingBot:
     def _propose_with_fallback(
         self, cycle_id: int, prompt_text: str, prompt_tickers: list[str]
     ):
-        """Try configured LLM providers in order, with one JSON-only retry per provider."""
+        """Try configured LLM providers in order, with retry for parse/validation errors."""
         last_errors: list[str] = []
         for prov_cfg, llm_client in self.llms:
             prov_name = prov_cfg["name"]
@@ -742,15 +742,22 @@ class TradingBot:
             self.store.insert_response(
                 prompt_id, result.text, result.input_tokens, result.output_tokens, None,
             )
+            logger.debug("Cycle %d: LLM response from %s (tokens: in=%d, out=%d):\n%s", 
+                        cycle_id, prov_name, result.input_tokens, result.output_tokens, result.text[:1000])
             parsed = parse_proposals(result.text, allowed_tickers=prompt_tickers)
             if parsed.parsed_ok:
+                logger.debug("Cycle %d: Parse successful from %s, %d proposals", cycle_id, prov_name, len(parsed.proposals))
                 return parsed
 
-            # One retry with a 'valid JSON only' nudge before failing over to next provider.
+            # Retry on validation errors (e.g., BUY missing stop_loss_pct/take_profit_pct)
+            # Also retry on JSON parse errors.
             err_hint = "; ".join(parsed.errors[:3]) or "invalid JSON"
+            logger.info("Cycle %d: LLM parse failed on %s: %s — retrying", cycle_id, prov_name, err_hint)
             nudge_prompt = (
                 f"{prompt_text}\n\n"
-                f"IMPORTANT: Your previous response could not be parsed ({err_hint}). "
+                f"IMPORTANT: Your previous response had errors ({err_hint}). "
+                "CRITICAL: BUY action REQUIRES confidence, stop_loss_pct, and take_profit_pct. "
+                "For CLOSE/HOLD, set stop_loss_pct and take_profit_pct to null. "
                 "Return ONLY a valid JSON array matching the exact schema."
             )
             retry_prompt_id = self.store.insert_prompt(
@@ -774,9 +781,12 @@ class TradingBot:
                 retry_result.output_tokens,
                 None,
             )
+            logger.debug("Cycle %d: LLM retry response from %s (tokens: in=%d, out=%d):\n%s",
+                        cycle_id, prov_name, retry_result.input_tokens, retry_result.output_tokens, retry_result.text[:1000])
             parsed_retry = parse_proposals(retry_result.text, allowed_tickers=prompt_tickers)
             parsed_retry.retry_used = True
             if parsed_retry.parsed_ok:
+                logger.info("Cycle %d: LLM retry successful on %s, %d proposals", cycle_id, prov_name, len(parsed_retry.proposals))
                 return parsed_retry
             last_errors.append(
                 f"{prov_name}: bad JSON ({'; '.join(parsed_retry.errors[:2])})"
@@ -890,6 +900,9 @@ class TradingBot:
             risk=self.cfg.get("risk", {}),
         )
 
+        logger.debug("Cycle %d: Prompt length=%d chars, tickers=%s", cycle_id, len(prompt_text), prompt_tickers)
+        logger.debug("Cycle %d: Prompt preview (first 500 chars):\n%s", cycle_id, prompt_text[:500])
+
         parsed = self._propose_with_fallback(cycle_id, prompt_text, prompt_tickers)
         if parsed is None:
             logger.warning("Cycle %d: LLM proposal failed (all providers exhausted)", cycle_id)
@@ -901,7 +914,9 @@ class TradingBot:
             logger.info("Cycle %d: No valid proposal for: %s", cycle_id, ", ".join(parsed.missing_tickers))
 
         logger.info("Cycle %d: LLM proposed actions: %s", cycle_id, 
-                    [(p.ticker, p.action, p.stop_loss_pct, p.take_profit_pct) for p in parsed.proposals])
+                    [(p.ticker, p.action, p.stop_loss_pct, p.take_profit_pct, p.confidence, p.reasoning) for p in parsed.proposals])
+        if parsed.retry_used:
+            logger.info("Cycle %d: LLM retry was used", cycle_id)
 
         # The LLM call can take a minute; refresh the clock before validating.
         clock = self.broker.get_clock()
@@ -927,6 +942,12 @@ class TradingBot:
             market = self._market_snapshot(
                 proposal.ticker, clock, indicators.get(proposal.ticker, {}), earnings
             )
+            logger.debug("Cycle %d: Validating %s: action=%s, conf=%.2f, stop=%.1f%%, target=%.1f%%, "
+                        "price=%.2f, atr=%.2f, atr_pct=%.2f%%, earnings=%s, mkt_open=%s",
+                        cycle_id, proposal.ticker, proposal.action, proposal.confidence,
+                        proposal.stop_loss_pct, proposal.take_profit_pct,
+                        market.price, market.atr, (market.atr / market.price * 100) if market.price > 0 else 0,
+                        market.earnings_within_days, market.market_open)
             decision = validate(proposal, account, market, self.cfg)
 
             self.store.insert_decision(
@@ -943,6 +964,10 @@ class TradingBot:
             if not decision.approved:
                 logger.info("Cycle %d: %s %s REJECTED: %s", cycle_id, proposal.action, proposal.ticker, 
                             "; ".join(decision.reasons or []))
+                logger.debug("Cycle %d: REJECT details for %s: equity=%.0f, open_risk=%.1f%%, "
+                            "cash=%.0f, bp=%.0f", 
+                            cycle_id, proposal.ticker, account.equity, 
+                            getattr(decision, 'open_risk_pct', 0), account.cash, account.buying_power)
                 continue
 
             # Log approval - HOLD/CLOSE don't have numeric trade details

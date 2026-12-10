@@ -253,8 +253,9 @@ def build_prompt(system_prompt: str, market_block: str, holdings_block: str,
         'Each proposal: {"action": "BUY" | "CLOSE" | "HOLD", "ticker": "AAPL", '
         '"confidence": 0.0-1.0, "stop_loss_pct": number, "take_profit_pct": number, '
         '"reasoning": "one or two short sentences"}.',
-        "BUY requires confidence, stop_loss_pct and take_profit_pct. "
-        "For CLOSE and HOLD set stop_loss_pct and take_profit_pct to null.",
+        "CRITICAL: BUY action REQUIRES all three fields: confidence, stop_loss_pct, take_profit_pct. "
+        "If any is missing, the proposal is REJECTED. "
+        "For CLOSE and HOLD, set stop_loss_pct and take_profit_pct to null.",
         "stop_loss_pct and take_profit_pct are percentages of the entry price "
         "as plain numbers (2.5 means 2.5%, 0.02 means 0.02%). "
         "Do NOT use fractions (0.02 != 2%). " + limits,

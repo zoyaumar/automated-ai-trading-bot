@@ -50,6 +50,7 @@ class RiskConfig(BaseModel):
     min_stop_atr_multiple: float = Field(ge=0)
     max_stop_pct: float = Field(ge=0, le=100)
     min_reward_to_risk: float = Field(ge=0)
+    min_confidence: float = Field(ge=0, le=1, default=0.5)
     trailing_stop_pct: float = Field(ge=0, le=100, default=0)
 
     @model_validator(mode="after")
