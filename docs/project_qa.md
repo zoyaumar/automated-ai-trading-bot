@@ -104,7 +104,45 @@ Covers `.env`, `data/bot.db`, `__pycache__/`, `.pytest_cache/`.
 ### `config.yaml`
 Runtime configuration (not secrets). `mode`, `watchlist`, `risk.*`,
 `timing.*`, `news.*`, `llm.*` (provider, model, rate limits, budget),
-`monitoring.*`.
+`execution.*`, `monitoring.*`.
+
+Key risk parameters (current production):
+- `max_total_open_risk_pct: 20` — portfolio risk budget (was 4%)
+- `min_confidence: 0.6` — minimum LLM confidence for BUY
+- `trailing_stop_pct: 2` — Alpaca server-side trailing stop %
+- `max_spread_pct: 2.0` — max bid/ask spread %
+- `max_price_deviation_pct: 3.0` — max price vs last close %
+
+Key timing:
+- `max_data_age_seconds: 180` — stale data threshold (was 120s)
+- `max_spread_pct: 2.0`, `max_price_deviation_pct: 3.0`
+
+News/earnings caching:
+- `earnings_cache_seconds: 3600` — 1 hour cache
+- `max_earnings_cache_age_days: 7`
+
+LLM providers (Groq primary, NVIDIA fallback):
+```yaml
+llm:
+  providers:
+    - name: groq
+      provider: openai_compat
+      base_url: https://api.groq.com/openai/v1
+      model: openai/gpt-oss-120b
+      api_key_env: GROQ_API_KEY
+    - name: nvidia-integrate
+      provider: openai_compat
+      base_url: https://integrate.api.nvidia.com/v1
+      model: nvidia/nemotron-3-ultra-550b-a55b
+      api_key_env: NVIDIA_API_KEY
+  timeout_seconds: 60
+  max_calls_per_day: 100
+```
+
+Watchlist (15 large-cap):
+```
+MSFT, AAPL, GOOGL, AMZN, NVDA, META, AVGO, JPM, V, MA, WMT, COST, XOM, LLY, TSM
+```
 
 ---
 
@@ -154,20 +192,26 @@ main.py ──► Broker ──► Alpaca (trade)
 at the first failure:
 
 1. Action must be BUY/CLOSE/HOLD (schema)
-2. Ticker must be on watchlist
+2. Ticker must be on watchlist (15 large-cap symbols)
 3. Stop distance >= `min_stop_atr_multiple` x ATR (min stop)
 4. Stop distance <= `max_stop_pct` of entry (max stop)
 5. Take profit >= `min_reward_to_risk` x stop distance (min R:R)
 6. Shares = `floor((equity * max_risk_per_trade_pct / 100) / stop_distance)`
 7. Shares <= `floor(max_position_pct * equity / entry)` (position cap)
 8. Shares > 0 (else reject)
-9. Portfolio: not already long, max open positions
+9. Portfolio: not already long, max open positions (5)
 10. Cash: `shares * entry < equity * min_cash_pct` (cash floor)
 11. Buying power: `shares * entry <= buying_power` (Alpaca limit)
-12. Timing: market open, data fresh, no earnings tomorrow
+12. Timing: market open, data fresh (`max_data_age_seconds: 180`), spread ≤ 2%, price deviation ≤ 3.5%, no earnings tomorrow
 13. Drawdown: HWM - equity < `max_drawdown_pct`
+14. Portfolio risk: existing open risk + new trade risk ≤ `max_total_open_risk_pct` (20%)
+15. Confidence: `min_confidence: 0.6` for BUY proposals
 
 If a check fails, `validate()` returns `Decision(approved=False)`.
+
+**Trailing Stops:** When `trailing_stop_pct > 0`, bracket orders include a 2% trailing stop (Alpaca server-side). The stop price trails upward as price moves favorably, locking in gains.
+
+**Risk Budget Awareness:** LLM receives current portfolio risk budget in prompt. On BUY rejection due to risk budget, one retry with budget context allows LLM to propose CLOSE + BUY swaps. Retry must propose at least one CLOSE action to be accepted.
 
 ---
 
@@ -179,6 +223,8 @@ If a check fails, `validate()` returns `Decision(approved=False)`.
 - **Fees/commissions**: not modeled.
 - **Slippage**: not modeled.
 - **Strategy**: only long-only, no shorting or options.
+- **Earnings dates**: only "within N days" check, not exact date/time
+- **Dividends**: not modeled
 
 ---
 

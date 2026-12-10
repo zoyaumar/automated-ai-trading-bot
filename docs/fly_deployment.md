@@ -239,55 +239,67 @@ Ensure `config.yaml` has appropriate limits:
 
 ```yaml
 mode: paper            # paper | live
-cycle_minutes: 30      # 30 min cycle (not 5 - that was for testing)
+cycle_minutes: 30      # 30 min cycle
 safety_check_minutes: 5
 watchlist:
-  - AAPL
   - MSFT
-  - NVDA
+  - AAPL
+  - GOOGL
   - AMZN
-  - SPY
-  - QQQ
+  - NVDA
+  - META
+  - AVGO
+  - JPM
+  - V
+  - MA
+  - WMT
+  - COST
+  - XOM
+  - LLY
+  - TSM
 
 risk:
   max_risk_per_trade_pct: 2
   max_position_pct: 15
   max_open_positions: 5
-  max_total_open_risk_pct: 4
+  max_total_open_risk_pct: 20
   min_cash_pct: 15
   daily_loss_limit_pct: 5
   max_drawdown_pct: 15
   min_stop_atr_multiple: 1.5
   max_stop_pct: 8
   min_reward_to_risk: 1.5
-  min_confidence: 0.5
+  min_confidence: 0.6
   scale_by_confidence: true
+  trailing_stop_pct: 2
 
 timing:
   skip_first_minutes: 15
   skip_last_minutes: 30
-  max_data_age_seconds: 120
+  max_data_age_seconds: 180
   earnings_skip_trading_days: 1
   cancel_unfilled_entry_minutes: 10
-  max_spread_pct: 1.0
-  max_price_deviation_pct: 2.0
+  max_spread_pct: 2.0
+  max_price_deviation_pct: 3.0
 
 news:
   headlines_enabled: true
   earnings_filter_enabled: true
+  earnings_cache_seconds: 3600
+  max_earnings_cache_age_days: 7
 
 llm:
   providers:
-    - name: nvidia-integrate
-      provider: openai_compat
-      base_url: https://integrate.api.nvidia.com/v1
-      model: nvidia/nemotron-3-ultra-550b-a55b
-      api_key_env: NVIDIA_API_KEY
     - name: groq
       provider: openai_compat
       base_url: https://api.groq.com/openai/v1
       model: openai/gpt-oss-120b
       api_key_env: GROQ_API_KEY
+    - name: nvidia-integrate
+      provider: openai_compat
+      base_url: https://integrate.api.nvidia.com/v1
+      model: nvidia/nemotron-3-ultra-550b-a55b
+      api_key_env: NVIDIA_API_KEY
   timeout_seconds: 60
   max_calls_per_day: 100
   monthly_budget_usd: 0

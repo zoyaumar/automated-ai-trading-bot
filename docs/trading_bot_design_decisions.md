@@ -31,21 +31,27 @@ This document defines the architecture, tooling, risk rules, and rollout plan fo
 
 Every AI proposal must pass all checks below. A single failure rejects the proposal and logs the reason.
 
-- **1. Schema & Whitelist:** Output must match the Pydantic schema. The ticker must be on the watchlist (AAPL, MSFT, NVDA, AMZN, SPY, QQQ). Actions are BUY, CLOSE, or HOLD only. BUY opens a long and CLOSE exits an existing long. No shorting.
+- **1. Schema & Whitelist:** Output must match the Pydantic schema. The ticker must be on the watchlist (15 large-cap symbols: MSFT, AAPL, GOOGL, AMZN, NVDA, META, AVGO, JPM, V, MA, WMT, COST, XOM, LLY, TSM). Actions are BUY, CLOSE, or HOLD only. BUY opens a long and CLOSE exits an existing long. No shorting.
 
 - **2. Stop & Target Bounds:** A stop-loss and take-profit are required. Stop distance must be at least 1.5× daily ATR and no more than 8% from entry. Take-profit must be at least 1.5× the stop distance.
 
 - **3. Risk Cap & ATR Sizing:** Shares = (2% of equity) ÷ stop distance. Position value is then capped at 15% of equity, which is usually the binding limit.
 
-- **4. Portfolio Limits:** Max 5 open positions. Total open risk (entry-to-stop distance × shares, summed across positions) must stay under 4% of equity.
+- **4. Portfolio Limits:** Max 5 open positions. Total open risk (entry-to-stop distance × shares, summed across positions) must stay under 20% of equity.
 
 - **5. 15% Cash Floor:** Rejects any trade that would leave less than 15% of equity in cash.
 
 - **6. Intraday Margin & Buying Power:** Reads Alpaca's account object before each order and rejects anything the account can't support. No margin leverage: total long exposure stays within equity. FINRA retired the PDT rule and its \$25,000 minimum on June 4, 2026, and Alpaca has removed it from its platform, so there is no day-trade counter. Alpaca replaced day-trade buying power with intraday buying power, so check field names against current docs in the sandbox. An optional daily trade cap can be configured.
 
-- **7. Timing & Data Guards:** Uses Alpaca's market clock. No new entries in the first 15 minutes after the open or the last 30 minutes before the close. Skip any ticker with earnings within 1 trading day. Reject everything if the latest quote or bar is older than 2 minutes or the WebSocket is down.
+- **7. Timing & Data Guards:** Uses Alpaca's market clock. No new entries in the first 15 minutes after the open or the last 30 minutes before the close. Skip any ticker with earnings within 1 trading day. Reject everything if the latest quote or bar is older than 3 minutes or the WebSocket is down. Spread must be ≤ 2%, price deviation from last close ≤ 3.5%.
 
 - **8. Drawdown Kill Switch:** Compares equity to the high-water mark. A 5% daily loss halts new entries for the day. A 15% drawdown from peak suspends trading until the client reviews. If the local database is lost, the peak is rebuilt from Alpaca's portfolio history rather than reset.
+
+- **9. Confidence Filter:** Minimum 0.6 confidence required for any BUY proposal. Proposals below threshold are treated as HOLD.
+
+- **10. Trailing Stops:** Optional 2% trailing stop on bracket orders (Alpaca server-side). When enabled, the stop price trails upward as price moves favorably, locking in gains while maintaining downside protection.
+
+- **11. Risk Budget Awareness:** LLM receives current portfolio risk budget in prompt (used % / limit, available %). On BUY rejection due to risk budget, one retry with budget context allows LLM to propose CLOSE + BUY swaps. Retry must propose at least one CLOSE action to be accepted.
 
 ## 4. Order Handling & Resilience
 
@@ -113,7 +119,7 @@ The AI layer is not backtested: models tend to have memorized how past markets m
 
 - **Data Feed Tier:** Free IEX real-time stream from Alpaca, Alpaca historical bars, Finnhub, and FRED.
 
-- **Approved Watchlist:** AAPL, MSFT, NVDA, AMZN, SPY, QQQ. Long-only.
+- **Approved Watchlist:** MSFT, AAPL, GOOGL, AMZN, NVDA, META, AVGO, JPM, V, MA, WMT, COST, XOM, LLY, TSM. Long-only.
 
 - **Go-Live Capital:** Client confirms the total capital to commit. Stage 2 uses 25% of it.
 
