@@ -48,6 +48,12 @@ logging.basicConfig(
     stream=None,  # defaults to sys.stderr, but fly captures both
 )
 
+# Reduce noise from verbose libraries
+logging.getLogger("urllib3.connectionpool").setLevel(logging.WARNING)
+logging.getLogger("websockets.client").setLevel(logging.CRITICAL)  # silence binary frames
+logging.getLogger("websockets.protocol").setLevel(logging.CRITICAL)
+logging.getLogger("alpaca.data.live.websocket").setLevel(logging.INFO)
+
 ET = ZoneInfo("America/New_York")
 
 # Closes first, so freed slots and cash are visible to the BUYs that follow.
@@ -742,8 +748,8 @@ class TradingBot:
             self.store.insert_response(
                 prompt_id, result.text, result.input_tokens, result.output_tokens, None,
             )
-            logger.debug("Cycle %d: LLM response from %s (tokens: in=%d, out=%d):\n%s", 
-                        cycle_id, prov_name, result.input_tokens, result.output_tokens, result.text[:1000])
+            logger.debug("Cycle %d: LLM response from %s (tokens: in=%d, out=%d)", 
+                        cycle_id, prov_name, result.input_tokens, result.output_tokens)
             parsed = parse_proposals(result.text, allowed_tickers=prompt_tickers)
             if parsed.parsed_ok:
                 logger.debug("Cycle %d: Parse successful from %s, %d proposals", cycle_id, prov_name, len(parsed.proposals))
@@ -781,8 +787,8 @@ class TradingBot:
                 retry_result.output_tokens,
                 None,
             )
-            logger.debug("Cycle %d: LLM retry response from %s (tokens: in=%d, out=%d):\n%s",
-                        cycle_id, prov_name, retry_result.input_tokens, retry_result.output_tokens, retry_result.text[:1000])
+            logger.debug("Cycle %d: LLM retry response from %s (tokens: in=%d, out=%d)", 
+                        cycle_id, prov_name, retry_result.input_tokens, retry_result.output_tokens)
             parsed_retry = parse_proposals(retry_result.text, allowed_tickers=prompt_tickers)
             parsed_retry.retry_used = True
             if parsed_retry.parsed_ok:
@@ -901,7 +907,6 @@ class TradingBot:
         )
 
         logger.debug("Cycle %d: Prompt length=%d chars, tickers=%s", cycle_id, len(prompt_text), prompt_tickers)
-        logger.debug("Cycle %d: Prompt preview (first 500 chars):\n%s", cycle_id, prompt_text[:500])
 
         parsed = self._propose_with_fallback(cycle_id, prompt_text, prompt_tickers)
         if parsed is None:
@@ -942,11 +947,14 @@ class TradingBot:
             market = self._market_snapshot(
                 proposal.ticker, clock, indicators.get(proposal.ticker, {}), earnings
             )
-            logger.debug("Cycle %d: Validating %s: action=%s, conf=%.2f, stop=%.1f%%, target=%.1f%%, "
+            stop_str = f"{proposal.stop_loss_pct:.1f}%" if proposal.stop_loss_pct is not None else "N/A"
+            target_str = f"{proposal.take_profit_pct:.1f}%" if proposal.take_profit_pct is not None else "N/A"
+            atr_pct = (market.atr / market.price * 100) if market.price > 0 else 0
+            logger.debug("Cycle %d: Validating %s: action=%s, conf=%.2f, stop=%s, target=%s, "
                         "price=%.2f, atr=%.2f, atr_pct=%.2f%%, earnings=%s, mkt_open=%s",
                         cycle_id, proposal.ticker, proposal.action, proposal.confidence,
-                        proposal.stop_loss_pct, proposal.take_profit_pct,
-                        market.price, market.atr, (market.atr / market.price * 100) if market.price > 0 else 0,
+                        stop_str, target_str,
+                        market.price, market.atr, atr_pct,
                         market.earnings_within_days, market.market_open)
             decision = validate(proposal, account, market, self.cfg)
 

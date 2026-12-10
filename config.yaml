@@ -22,14 +22,14 @@ risk:
   max_risk_per_trade_pct: 2
   max_position_pct: 15
   max_open_positions: 5
-  max_total_open_risk_pct: 20
+  max_total_open_risk_pct: 25
   min_cash_pct: 15
   daily_loss_limit_pct: 5
   max_drawdown_pct: 15
   min_stop_atr_multiple: 1.5
   max_stop_pct: 8
   min_reward_to_risk: 1.5
-  min_confidence: 0.6
+  min_confidence: 0.5
   scale_by_confidence: true
   trailing_stop_pct: 2        # 0 = disabled, >0 = trailing stop % (e.g., 3.0)
 
