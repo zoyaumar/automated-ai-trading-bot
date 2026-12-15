@@ -198,6 +198,22 @@ class TradingBot:
         clean = {str(k).upper(): float(v) for k, v in positions.items() if float(v) > 0}
         self.store.set_state("known_positions", json.dumps(clean, sort_keys=True))
 
+    def _load_trailing_highs(self) -> dict[str, float]:
+        raw = self.store.get_state("trailing_highs")
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return {str(k).upper(): float(v) for k, v in data.items() if float(v) > 0}
+        except (ValueError, TypeError):
+            logger.warning("Corrupt trailing_highs in bot_state; resetting")
+        return {}
+
+    def _save_trailing_highs(self, highs: dict[str, float]) -> None:
+        clean = {str(k).upper(): float(v) for k, v in highs.items() if float(v) > 0}
+        self.store.set_state("trailing_highs", json.dumps(clean, sort_keys=True))
+
     def _ensure_high_water_mark(self) -> None:
         """Rebuild HWM from Alpaca portfolio history if missing (e.g., DB deleted)."""
         if self.high_water_mark > 0:
@@ -367,14 +383,36 @@ class TradingBot:
             )
             return False
 
+    @staticmethod
+    def _closing_sell_quantities(open_orders: list[dict]) -> dict[str, float]:
+        """Remaining qty on active SELL market orders (e.g. an in-flight CLOSE)."""
+        closing: dict[str, float] = {}
+        for o in open_orders:
+            side = str(o.get("side", "")).lower().split(".")[-1]
+            otype = str(o.get("type", "")).lower().split(".")[-1]
+            status = str(o.get("status", "")).lower().split(".")[-1]
+            if side != "sell" or otype != "market":
+                continue
+            if status in ("filled", "canceled", "expired", "rejected", "replaced", "done_for_day"):
+                continue
+            qty = float(o.get("qty") or 0.0)
+            filled_qty = float(o.get("filled_qty") or 0.0)
+            remaining = max(0.0, qty - filled_qty)
+            if remaining > 0:
+                sym = str(o.get("symbol") or "").upper()
+                if sym:
+                    closing[sym] = closing.get(sym, 0.0) + remaining
+        return closing
+
     def _recover_unprotected_positions(self, rec: dict) -> bool:
         """Re-submit missing stops from DB records; close position if recovery fails."""
         unprotected = list(rec.get("unprotected_positions") or [])
         if not unprotected:
             return True
 
-        # Check for existing stop legs (including bracket stop legs) before attempting recovery
+        # Check for existing stop legs (including bracket stop legs) and active close orders
         existing_stop_qty = self.broker.get_existing_stop_quantities()
+        closing_qty = self._closing_sell_quantities(rec.get("open_orders") or [])
 
         already_protected: set[str] = set()
         submitted_stops: list[str] = []
@@ -384,6 +422,16 @@ class TradingBot:
         for sym in unprotected:
             qty = float(rec.get("positions", {}).get(sym, 0.0))
             if qty <= 0:
+                continue
+
+            # If a market SELL close order is already in flight, don't fight it
+            if closing_qty.get(sym.upper(), 0.0) >= qty - 1e-6:
+                logger.info(
+                    "Position %s has an active closing sell order (qty=%s); skipping stop recovery",
+                    sym,
+                    closing_qty[sym.upper()],
+                )
+                already_protected.add(sym)
                 continue
 
             # If a bracket stop leg already covers this position, skip recovery
@@ -471,18 +519,20 @@ class TradingBot:
         final_rec = recheck if recheck is not None else self.broker.reconcile()
         final_unprotected = list(final_rec.get("unprotected_positions") or [])
         if final_unprotected:
-            # For symbols seen with an existing bracket stop leg earlier, confirm directly
-            # with flat stop orders before failing, in case reconcile() saw a transient lag;
-            # Safety net: re-verify symbols we thought were protected still have stops
-            # (stops could be cancelled or positions could grow after our checks).
+            # For symbols seen with an existing bracket stop leg or active closing order earlier,
+            # confirm directly before failing, in case reconcile() saw a transient lag.
             final_stops = self.broker.get_existing_stop_quantities()
+            final_closing = self._closing_sell_quantities(final_rec.get("open_orders") or [])
             final_positions = final_rec.get("positions") or {}
             still_unprotected = [
                 sym
                 for sym in final_unprotected
                 if not (
                     sym in already_protected
-                    and final_stops.get(sym, 0.0) >= float(final_positions.get(sym, 0.0)) - 1e-6
+                    and (
+                        final_stops.get(sym, 0.0) >= float(final_positions.get(sym, 0.0)) - 1e-6
+                        or final_closing.get(sym.upper(), 0.0) >= float(final_positions.get(sym, 0.0)) - 1e-6
+                    )
                 )
             ]
             if still_unprotected:
@@ -693,6 +743,109 @@ class TradingBot:
         if sent:
             self.store.set_state("last_summary_date", today_str)
 
+    def _update_trailing_stops(self, account: AccountSnapshot) -> bool:
+        """Raise stop orders monotonically once position gain covers trailing_stop_pct.
+
+        Returns True if at least one stop order was replaced on Alpaca.
+        """
+        trail_pct = float(self.cfg.get("risk", {}).get("trailing_stop_pct", 0) or 0)
+        if trail_pct <= 0:
+            return False
+
+        stored_highs = self._load_trailing_highs()
+        held_syms = {s.upper() for s, p in account.positions.items() if float(p.get("qty") or 0) > 0}
+        highs = {s: v for s, v in stored_highs.items() if s in held_syms}
+        changed = highs != stored_highs
+
+        if not held_syms:
+            if changed:
+                self._save_trailing_highs(highs)
+            return False
+
+        closing_qty = self._closing_sell_quantities(account.open_orders)
+        inactive = {"filled", "canceled", "expired", "rejected", "replaced", "done_for_day"}
+        replaced_any = False
+
+        for sym, pos in account.positions.items():
+            sym_u = sym.upper()
+            qty = float(pos.get("qty") or 0.0)
+            avg_entry = float(pos.get("avg_entry_price") or 0.0)
+            if qty <= 0 or avg_entry <= 0:
+                continue
+            if closing_qty.get(sym_u, 0.0) > 0:
+                continue
+
+            raw_cur = pos.get("current_price")
+            cur_price = float(raw_cur) if raw_cur is not None else 0.0
+            if cur_price <= 0:
+                q = self.ws.get_quote(sym_u)
+                if q and q.get("bid_price") and q.get("ask_price"):
+                    cur_price = (float(q["bid_price"]) + float(q["ask_price"])) / 2.0
+            if cur_price <= 0:
+                continue
+
+            prev_high = highs.get(sym_u, avg_entry)
+            highest = max(prev_high, cur_price)
+            if highest != highs.get(sym_u):
+                highs[sym_u] = highest
+                changed = True
+
+            sym_stops = []
+            sym_targets = []
+            for o in account.open_orders:
+                if str(o.get("symbol") or "").upper() != sym_u:
+                    continue
+                status = str(o.get("status") or "").lower().split(".")[-1]
+                if status in inactive:
+                    continue
+                side = str(o.get("side") or "").lower().split(".")[-1]
+                if side != "sell":
+                    continue
+                if o.get("stop_price") is not None:
+                    sym_stops.append(o)
+                elif o.get("limit_price") is not None:
+                    sym_targets.append(o)
+
+            if len(sym_stops) != 1:
+                continue
+            stop_order = sym_stops[0]
+            stop_qty = float(stop_order.get("qty") or 0.0)
+            if stop_qty < qty - 1e-6:
+                continue
+
+            current_stop = float(stop_order["stop_price"])
+            candidate_stop = _round_price(highest * (1.0 - trail_pct / 100.0))
+
+            # 1. Breakeven+ activation guard: never tighten inside initial ATR room while underwater
+            if candidate_stop < _round_price(avg_entry):
+                continue
+            # 2. Ratchet upward only, with step throttle (>= 0.25% and >= $0.05) to avoid penny churn
+            if candidate_stop <= current_stop:
+                continue
+            if (candidate_stop - current_stop) < 0.05 or (candidate_stop - current_stop) / current_stop < 0.0025:
+                continue
+            # 3. Keep below current market price and below any OCO take-profit limit
+            if candidate_stop >= cur_price * 0.999:
+                continue
+            if sym_targets:
+                min_tp = min(float(t["limit_price"]) for t in sym_targets)
+                if candidate_stop >= min_tp:
+                    continue
+
+            try:
+                self.broker.replace_stop_order(str(stop_order["id"]), candidate_stop)
+                replaced_any = True
+                self._send_alert(
+                    "Trailing Stop",
+                    f"{sym_u}: stop raised ${current_stop:.2f} -> ${candidate_stop:.2f} (high ${highest:.2f})",
+                )
+            except Exception as exc:
+                logger.warning("Trailing stop replace skipped for %s: %s", sym_u, exc)
+
+        if changed:
+            self._save_trailing_highs(highs)
+        return replaced_any
+
     def _run_safety_checks(self) -> None:
         """Run periodic safety checks (orders, stale entries, drawdown, stops)."""
         clock = self.broker.get_clock()
@@ -716,6 +869,8 @@ class TradingBot:
                     "Paused",
                     "Safety check detected an issue. Bot paused; send /resume once resolved.",
                 )
+            else:
+                self._update_trailing_stops(acct)
         else:
             logger.debug("Safety check: skipped protection check (paused=%s, drawdown_suspended=%s)", 
                         self.paused, self.drawdown_suspended)
@@ -804,23 +959,33 @@ class TradingBot:
 
     def _calculate_risk_budget(self, account: AccountSnapshot) -> tuple[float, float, float]:
         """Calculate current open risk and available budget.
-        
+
         Returns:
             (open_risk_pct, available_risk_pct, max_total_open_risk_pct)
         """
         max_total = self.cfg.get("risk", {}).get("max_total_open_risk_pct", 20)
-        # Only pass pending BUY orders (entries) to _open_risk.
-        # Held position stops are already in account.open_orders and will be
-        # processed by _open_risk from account.open_orders directly.
-        # We only want to add risk from pending BUY entries that don't have stops yet.
         pending = []
         for o in account.open_orders:
-            if all(k in o for k in ("symbol", "qty", "price", "side")):
-                # Only include BUY orders (pending entries), not SELL stops
-                if o.get("side", "").lower() == "buy":
-                    stop = o.get("stop_price") or o.get("stop")
-                    if stop is not None:
-                        pending.append({**o, "stop": stop})
+            if str(o.get("side", "")).lower().split(".")[-1] != "buy":
+                continue
+            price = o.get("limit_price") if o.get("limit_price") is not None else o.get("price")
+            if price is None:
+                continue
+            stop = o.get("stop_price") if o.get("stop_price") is not None else o.get("stop")
+            if stop is None:
+                for leg in (o.get("legs") or []):
+                    if (
+                        str(leg.get("side", "")).lower().split(".")[-1] == "sell"
+                        and leg.get("stop_price") is not None
+                    ):
+                        stop = leg["stop_price"]
+                        break
+            pending.append({
+                "symbol": o.get("symbol"),
+                "qty": float(o.get("qty") or 0.0),
+                "price": float(price),
+                "stop": float(stop) if stop is not None else None,
+            })
         open_risk_dollars = _open_risk(account, pending)
         open_risk_pct = (open_risk_dollars / account.equity * 100) if account.equity > 0 else 0.0
         available_pct = max(0.0, max_total - open_risk_pct)
@@ -870,6 +1035,9 @@ class TradingBot:
             )
             self.store.update_cycle(cycle_id, paused=True)
             return
+
+        if self._update_trailing_stops(account):
+            account = self._account_snapshot()
 
         # One request for all symbols; then per-symbol indicators, skipping bad data.
         watchlist = list(self.cfg["watchlist"])
@@ -963,126 +1131,128 @@ class TradingBot:
         # The LLM call can take a minute; refresh the clock before validating.
         clock = self.broker.get_clock()
 
-        for prop_schema in sorted(parsed.proposals, key=lambda p: _ACTION_ORDER[p.action]):
-            proposal = Proposal(
-                action=prop_schema.action,
-                ticker=prop_schema.ticker,
-                confidence=prop_schema.confidence,
-                stop_loss_pct=prop_schema.stop_loss_pct,
-                take_profit_pct=prop_schema.take_profit_pct,
-                reasoning=prop_schema.reasoning,
-            )
-            self.store.insert_proposal(
-                cycle_id=cycle_id,
-                ticker=proposal.ticker,
-                action=proposal.action,
-                confidence=proposal.confidence,
-                stop_loss_pct=proposal.stop_loss_pct,
-                take_profit_pct=proposal.take_profit_pct,
-                reasoning=proposal.reasoning,
-            )
-            market = self._market_snapshot(
-                proposal.ticker, clock, indicators.get(proposal.ticker, {}), earnings
-            )
-            stop_str = f"{proposal.stop_loss_pct:.1f}%" if proposal.stop_loss_pct is not None else "N/A"
-            target_str = f"{proposal.take_profit_pct:.1f}%" if proposal.take_profit_pct is not None else "N/A"
-            atr_pct = (market.atr / market.price * 100) if market.price > 0 else 0
-            logger.debug("Cycle %d: Validating %s: action=%s, conf=%.2f, stop=%s, target=%s, "
-                        "price=%.2f, atr=%.2f, atr_pct=%.2f%%, earnings=%s, mkt_open=%s",
-                        cycle_id, proposal.ticker, proposal.action, proposal.confidence,
-                        stop_str, target_str,
-                        market.price, market.atr, atr_pct,
-                        market.earnings_within_days, market.market_open)
-            decision = validate(proposal, account, market, self.cfg)
+        for _pass in range(2):
+            retry_with_new_proposals = False
+            for prop_schema in sorted(parsed.proposals, key=lambda p: _ACTION_ORDER[p.action]):
+                proposal = Proposal(
+                    action=prop_schema.action,
+                    ticker=prop_schema.ticker,
+                    confidence=prop_schema.confidence,
+                    stop_loss_pct=prop_schema.stop_loss_pct,
+                    take_profit_pct=prop_schema.take_profit_pct,
+                    reasoning=prop_schema.reasoning,
+                )
+                self.store.insert_proposal(
+                    cycle_id=cycle_id,
+                    ticker=proposal.ticker,
+                    action=proposal.action,
+                    confidence=proposal.confidence,
+                    stop_loss_pct=proposal.stop_loss_pct,
+                    take_profit_pct=proposal.take_profit_pct,
+                    reasoning=proposal.reasoning,
+                )
+                market = self._market_snapshot(
+                    proposal.ticker, clock, indicators.get(proposal.ticker, {}), earnings
+                )
+                stop_str = f"{proposal.stop_loss_pct:.1f}%" if proposal.stop_loss_pct is not None else "N/A"
+                target_str = f"{proposal.take_profit_pct:.1f}%" if proposal.take_profit_pct is not None else "N/A"
+                atr_pct = (market.atr / market.price * 100) if market.price > 0 else 0
+                logger.debug("Cycle %d: Validating %s: action=%s, conf=%.2f, stop=%s, target=%s, "
+                            "price=%.2f, atr=%.2f, atr_pct=%.2f%%, earnings=%s, mkt_open=%s",
+                            cycle_id, proposal.ticker, proposal.action, proposal.confidence,
+                            stop_str, target_str,
+                            market.price, market.atr, atr_pct,
+                            market.earnings_within_days, market.market_open)
+                decision = validate(proposal, account, market, self.cfg)
 
-            self.store.insert_decision(
-                cycle_id=cycle_id,
-                ticker=proposal.ticker,
-                approved=decision.approved,
-                shares=decision.shares,
-                entry_price=decision.entry,
-                stop_price=decision.stop,
-                target_price=decision.target,
-                reason="; ".join(decision.reasons or []),
-                config_hash=self.settings.config_hash,
-            )
-            if not decision.approved:
-                reasons = "; ".join(decision.reasons or [])
-                logger.info("Cycle %d: %s %s REJECTED: %s", cycle_id, proposal.action, proposal.ticker, reasons)
-                logger.debug("Cycle %d: REJECT details for %s: equity=%.0f, open_risk=%.1f%%, "
-                            "cash=%.0f, bp=%.0f", 
-                            cycle_id, proposal.ticker, account.equity, 
-                            getattr(decision, 'open_risk_pct', 0), account.cash, account.buying_power)
-                
-                # Retry on "total open risk" rejection for BUY - give LLM chance to propose CLOSE + BUY swap
-                if (proposal.action == "BUY" and "total open risk" in reasons.lower() 
-                        and not getattr(self, '_risk_retry_done', False)):
-                    logger.info("Cycle %d: Risk budget full — retrying LLM with budget info for swap", cycle_id)
-                    self._risk_retry_done = True
-                    # Rebuild prompt with updated risk budget (after rejection, account unchanged)
-                    open_risk_pct, available_pct, max_total_pct = self._calculate_risk_budget(account)
-                    risk_retry_prompt = (
-                        f"{prompt_text}\n\n"
-                        f"IMPORTANT: Your BUY for {proposal.ticker} was REJECTED due to risk budget.\n"
-                        f"Current: {open_risk_pct:.1f}% used / {max_total_pct:.0f}% limit. "
-                        f"Available: {available_pct:.1f}% (each trade risks ~2%).\n"
-                        f"You may propose CLOSE for an existing position to free up risk budget, "
-                        f"then BUY for a better opportunity. Use CLOSE for positions you want to exit.\n"
-                        f"Return ONLY a valid JSON array matching the exact schema."
-                    )
-                    # Retry with same provider
-                    for prov_cfg, llm_client in self.llms:
-                        prov_name = prov_cfg["name"]
-                        model_name = prov_cfg["model"]
-                        try:
-                            retry_result = llm_client.propose(system="", user=risk_retry_prompt)
-                            self.store.insert_response(
-                                self.store.insert_prompt(cycle_id, prov_name, model_name, risk_retry_prompt),
-                                retry_result.text, retry_result.input_tokens, retry_result.output_tokens, None
-                            )
-                            logger.debug("Cycle %d: Risk retry response from %s (tokens: in=%d, out=%d)", 
-                                        cycle_id, prov_name, retry_result.input_tokens, retry_result.output_tokens)
-                            parsed_retry = parse_proposals(retry_result.text, allowed_tickers=prompt_tickers)
-                            if parsed_retry.parsed_ok:
-                                # Guard: retry must propose at least one CLOSE to free risk budget
-                                has_close = any(p.action == "CLOSE" for p in parsed_retry.proposals)
-                                if not has_close:
-                                    logger.warning("Cycle %d: Risk retry produced no CLOSE actions, skipping retry", cycle_id)
-                                else:
-                                    logger.info("Cycle %d: Risk retry successful on %s, %d proposals", cycle_id, prov_name, len(parsed_retry.proposals))
-                                    # Replace the rejected proposal with the retry result
-                                    parsed = parsed_retry
-                                    break
-                        except Exception as exc:
-                            logger.warning("Risk retry on %s failed: %s", prov_name, exc)
-                    if not parsed.parsed_ok:
+                self.store.insert_decision(
+                    cycle_id=cycle_id,
+                    ticker=proposal.ticker,
+                    approved=decision.approved,
+                    shares=decision.shares,
+                    entry_price=decision.entry,
+                    stop_price=decision.stop,
+                    target_price=decision.target,
+                    reason="; ".join(decision.reasons or []),
+                    config_hash=self.settings.config_hash,
+                )
+                if not decision.approved:
+                    reasons = "; ".join(decision.reasons or [])
+                    logger.info("Cycle %d: %s %s REJECTED: %s", cycle_id, proposal.action, proposal.ticker, reasons)
+                    logger.debug("Cycle %d: REJECT details for %s: equity=%.0f, open_risk=%.1f%%, "
+                                "cash=%.0f, bp=%.0f",
+                                cycle_id, proposal.ticker, account.equity,
+                                getattr(decision, 'open_risk_pct', 0), account.cash, account.buying_power)
+
+                    # Retry on "total open risk" rejection for BUY - give LLM chance to propose CLOSE + BUY swap
+                    if (proposal.action == "BUY" and "total open risk" in reasons.lower()
+                            and not getattr(self, '_risk_retry_done', False)):
+                        logger.info("Cycle %d: Risk budget full — retrying LLM with budget info for swap", cycle_id)
+                        self._risk_retry_done = True
+                        open_risk_pct, available_pct, max_total_pct = self._calculate_risk_budget(account)
+                        risk_retry_prompt = (
+                            f"{prompt_text}\n\n"
+                            f"IMPORTANT: Your BUY for {proposal.ticker} was REJECTED due to risk budget.\n"
+                            f"Current: {open_risk_pct:.1f}% used / {max_total_pct:.0f}% limit. "
+                            f"Available: {available_pct:.1f}% (each trade risks ~2%).\n"
+                            f"You may propose CLOSE for an existing position to free up risk budget, "
+                            f"then BUY for a better opportunity. Use CLOSE for positions you want to exit.\n"
+                            f"Return ONLY a valid JSON array matching the exact schema."
+                        )
+                        for prov_cfg, llm_client in self.llms:
+                            prov_name = prov_cfg["name"]
+                            model_name = prov_cfg["model"]
+                            try:
+                                retry_result = llm_client.propose(system="", user=risk_retry_prompt)
+                                self.store.insert_response(
+                                    self.store.insert_prompt(cycle_id, prov_name, model_name, risk_retry_prompt),
+                                    retry_result.text, retry_result.input_tokens, retry_result.output_tokens, None
+                                )
+                                logger.debug("Cycle %d: Risk retry response from %s (tokens: in=%d, out=%d)",
+                                            cycle_id, prov_name, retry_result.input_tokens, retry_result.output_tokens)
+                                parsed_retry = parse_proposals(retry_result.text, allowed_tickers=prompt_tickers)
+                                if parsed_retry.parsed_ok:
+                                    # Guard: retry must propose at least one CLOSE to free risk budget
+                                    has_close = any(p.action == "CLOSE" for p in parsed_retry.proposals)
+                                    if not has_close:
+                                        logger.warning("Cycle %d: Risk retry produced no CLOSE actions, skipping retry", cycle_id)
+                                    else:
+                                        logger.info("Cycle %d: Risk retry successful on %s, %d proposals", cycle_id, prov_name, len(parsed_retry.proposals))
+                                        parsed = parsed_retry
+                                        retry_with_new_proposals = True
+                                        break
+                            except Exception as exc:
+                                logger.warning("Risk retry on %s failed: %s", prov_name, exc)
+                        if retry_with_new_proposals:
+                            break
                         logger.warning("Cycle %d: Risk retry failed", cycle_id)
-                    # Re-process the cycle with new proposals
+
                     continue
-                
-                continue
 
-            # Log approval - HOLD/CLOSE don't have numeric trade details
-            if proposal.action in ("HOLD", "CLOSE"):
-                logger.info("Cycle %d: %s %s APPROVED", cycle_id, proposal.action, proposal.ticker)
-            else:  # BUY
-                logger.info("Cycle %d: %s %s APPROVED: shares=%.4f, entry=%.4f, stop=%.4f, target=%.4f",
-                            cycle_id, proposal.action, proposal.ticker,
-                            decision.shares, decision.entry, decision.stop, decision.target)
+                # Log approval - HOLD/CLOSE don't have numeric trade details
+                if proposal.action in ("HOLD", "CLOSE"):
+                    logger.info("Cycle %d: %s %s APPROVED", cycle_id, proposal.action, proposal.ticker)
+                else:  # BUY
+                    logger.info("Cycle %d: %s %s APPROVED: shares=%.4f, entry=%.4f, stop=%.4f, target=%.4f",
+                                cycle_id, proposal.action, proposal.ticker,
+                                decision.shares, decision.entry, decision.stop, decision.target)
 
-            # Re-read the account after every executed order, so the next proposal
-            # sees the new pending order / closed position.
-            if proposal.action == "CLOSE":
-                logger.info("Cycle %d: Executing CLOSE for %s", cycle_id, proposal.ticker)
-                if self._execute_close(proposal.ticker):
-                    account = self._account_snapshot()
-            elif (proposal.action == "BUY" and decision.shares and decision.entry
-                    and decision.stop and decision.target):
-                logger.info("Cycle %d: Executing BUY for %s", cycle_id, proposal.ticker)
-                trail_pct = self.cfg.get("risk", {}).get("trailing_stop_pct", 0)
-                trail_pct = trail_pct if trail_pct > 0 else None
-                if self._execute_buy(cycle_id, proposal.ticker, decision, trail_percent=trail_pct):
-                    account = self._account_snapshot()
+                # Re-read the account after every executed order, so the next proposal
+                # sees the new pending order / closed position.
+                if proposal.action == "CLOSE":
+                    logger.info("Cycle %d: Executing CLOSE for %s", cycle_id, proposal.ticker)
+                    if self._execute_close(proposal.ticker):
+                        account = self._account_snapshot()
+                elif (proposal.action == "BUY" and decision.shares and decision.entry
+                        and decision.stop and decision.target):
+                    logger.info("Cycle %d: Executing BUY for %s", cycle_id, proposal.ticker)
+                    trail_pct = self.cfg.get("risk", {}).get("trailing_stop_pct", 0)
+                    trail_pct = trail_pct if trail_pct > 0 else None
+                    if self._execute_buy(cycle_id, proposal.ticker, decision, trail_percent=trail_pct):
+                        account = self._account_snapshot()
+
+            if not retry_with_new_proposals:
+                break
 
         logger.info("Cycle %d end: equity=%.2f, cash=%.2f, buying_power=%.2f, positions=%s",
                     cycle_id, account.equity, account.cash, account.buying_power,
@@ -1155,6 +1325,22 @@ class TradingBot:
             logger.exception("Close failed for %s", ticker)
             self._send_alert("Close Error", f"{ticker}: {type(exc).__name__}: {str(exc)[:300]}")
             return False
+
+        # Market close fills asynchronously; poll briefly so subsequent snapshot sees it settled.
+        sym = ticker.upper()
+        for _ in range(3):
+            try:
+                acct = self.broker.get_account(high_water_mark=self.high_water_mark)
+                if sym not in {k.upper() for k in acct.positions}:
+                    known = self._load_known_positions()
+                    if known is not None and sym in known:
+                        known.pop(sym, None)
+                        self._save_known_positions(known)
+                    break
+            except Exception:
+                break
+            time.sleep(0.5)
+
         self._send_alert("Position Closing", f"{ticker}: close submitted (LLM CLOSE).")
         return True
 

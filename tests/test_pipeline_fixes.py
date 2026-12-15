@@ -73,18 +73,30 @@ def test_telegram_400_non_formatting_does_not_retry() -> None:
 
 def test_broker_submit_bracket_defaults_to_gtc() -> None:
     broker = Broker("k", "s", paper=True)
-    submitted_data = []
+    submitted_reqs = []
     broker._trading = MagicMock()
-    # Mock _lookup_order to return None (no existing order)
-    broker._trading.get_order_by_client_id.return_value = None
-    # Mock post to capture the submitted data
-    broker._trading.post.side_effect = lambda path, data: (submitted_data.append(data), SimpleNamespace(id="test-order-id", client_order_id=data.get("client_order_id")))[1]
+    broker._trading.submit_order.side_effect = lambda r: (
+        submitted_reqs.append(r),
+        SimpleNamespace(id="test-order-id", client_order_id=r.client_order_id),
+    )[1]
 
     broker.submit_bracket_order(
         symbol="AAPL", qty=5, entry_price=150.0, stop_price=140.0, target_price=170.0,
         client_order_id="paper-c1-AAPL-buy",
     )
-    assert submitted_data[0]["time_in_force"] == TimeInForce.GTC
+    assert submitted_reqs[0].time_in_force == TimeInForce.GTC
+
+
+def test_broker_replace_stop_order() -> None:
+    broker = Broker("k", "s", paper=True)
+    broker._trading = MagicMock()
+    broker._trading.replace_order_by_id.return_value = SimpleNamespace(id="new-stop-id")
+
+    res = broker.replace_stop_order("sl-1", 104.567)
+    assert res.id == "new-stop-id"
+    order_id, req = broker._trading.replace_order_by_id.call_args[0]
+    assert order_id == "sl-1"
+    assert req.stop_price == 104.57
 
 
 def test_broker_submit_stop_order() -> None:
@@ -513,16 +525,17 @@ def test_risk_retry_on_total_open_risk_rejection(tmp_path: Path, monkeypatch: py
     
     call_count_validate = [0]
     
+    from bot.risk import Decision
+
     def mock_validate(proposal, account, market, cfg):
-        from bot.risk import Decision
         call_count_validate[0] += 1
         if call_count_validate[0] == 1 and proposal.ticker == "AAPL" and proposal.action == "BUY":
             return Decision(approved=False, reasons=["total open risk 22.0% > limit 20.0%"])
-        return Decision(approved=True, shares=10, entry=150.0, stop=144.0, target=165.0, reasons=None)
-    
-    from bot.risk import validate as real_validate
-    import bot.risk as risk_mod
-    risk_mod.validate = mock_validate
+        if proposal.action == "CLOSE":
+            return Decision(approved=True, reasons=["close approved"])
+        return Decision(approved=True, shares=10, entry=150.0, stop=144.0, target=165.0, reasons=["approved"])
+
+    monkeypatch.setattr("bot.main.validate", mock_validate)
     
     bot._cancel_stale_entry_orders = MagicMock()
     bot._check_drawdown_halt = MagicMock()
@@ -552,6 +565,194 @@ def test_risk_retry_on_total_open_risk_rejection(tmp_path: Path, monkeypatch: py
     bot._run_cycle()
     
     assert call_count[0] == 2, "LLM should be called twice (initial + retry)"
-    
-    risk_mod.validate = real_validate
+    bot._execute_close.assert_called_once_with("WMT")
+    bot._execute_buy.assert_called_once()
+    bot.store.close()
+
+
+def test_broker_get_account_flat_includes_held_stops_and_excludes_inactive() -> None:
+    """HELD bracket stop legs must be visible to _open_risk; closed orders must be filtered out."""
+    from alpaca.trading.enums import OrderStatus, OrderType
+    from bot.risk import _open_risk
+
+    broker = Broker("k", "s", paper=True)
+    broker._trading = MagicMock()
+    broker._trading.get_account.return_value = SimpleNamespace(
+        equity="100000", cash="89000", buying_power="380000", last_equity="100000",
+    )
+    broker._trading.get_all_positions.return_value = [
+        SimpleNamespace(symbol="LLY", qty="8", avg_entry_price="1368.45", market_value="10737.92", unrealized_pl="-209.68"),
+    ]
+    broker._trading.get_orders.return_value = [
+        SimpleNamespace(
+            id="tp1", client_order_id="tp1", symbol="LLY", side=OrderSide.SELL,
+            order_type=OrderType.LIMIT, order_class="bracket", time_in_force=TimeInForce.GTC,
+            status=OrderStatus.NEW, qty="8", filled_qty="0", filled_avg_price=None,
+            limit_price="1533.2", stop_price=None, created_at=None, submitted_at=None, filled_at=None, legs=[],
+        ),
+        SimpleNamespace(
+            id="sl1", client_order_id="sl1", symbol="LLY", side=OrderSide.SELL,
+            order_type=OrderType.STOP, order_class="bracket", time_in_force=TimeInForce.GTC,
+            status=OrderStatus.HELD, qty="8", filled_qty="0", filled_avg_price=None,
+            limit_price=None, stop_price="1307.33", created_at=None, submitted_at=None, filled_at=None, legs=[],
+        ),
+        SimpleNamespace(
+            id="old-buy", client_order_id="old-buy", symbol="AAPL", side=OrderSide.BUY,
+            order_type=OrderType.LIMIT, order_class="bracket", time_in_force=TimeInForce.GTC,
+            status=OrderStatus.FILLED, qty="27", filled_qty="27", filled_avg_price="340.27",
+            limit_price="340.72", stop_price=None, created_at=None, submitted_at=None, filled_at=None, legs=[],
+        ),
+    ]
+
+    flat = broker.get_account_flat()
+    assert len(flat.open_orders) == 2
+    snap = AccountSnapshot(
+        equity=flat.equity, cash=flat.cash, buying_power=flat.buying_power,
+        positions=flat.positions, open_orders=flat.open_orders,
+        daily_start_equity=flat.daily_start_equity, high_water_mark=flat.high_water_mark,
+    )
+    risk_dollars = _open_risk(snap, [])
+    # 8 * (1368.45 - 1307.33) = $488.96 (~0.49%), NOT 8 * 1368.45 = $10,947.60 (~10.95%)
+    assert risk_dollars == pytest.approx(8 * (1368.45 - 1307.33))
+
+
+def test_recover_unprotected_skips_active_closing_market_sell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An in-flight SELL market close (e.g. partial fill) must not trigger Missing Stop + pause."""
+    bot = _make_bot(tmp_path, monkeypatch)
+    bot._save_known_positions({"AMZN": 40.0})
+    bot.broker.get_existing_stop_quantities = MagicMock(return_value={})
+    bot.broker.submit_stop_order = MagicMock()
+    bot.broker.close_position = MagicMock()
+    bot.broker.reconcile = MagicMock(return_value={
+        "positions": {"AMZN": 9.0},
+        "open_orders": [
+            {
+                "id": "close-1",
+                "client_order_id": "14b1154d",
+                "symbol": "AMZN",
+                "side": "sell",
+                "type": "market",
+                "status": "partially_filled",
+                "qty": 40.0,
+                "filled_qty": 31.0,
+            }
+        ],
+        "unprotected_positions": ["AMZN"],
+    })
+
+    ok = bot._protection_check()
+    assert ok is True
+    assert bot.paused is False
+    bot.broker.submit_stop_order.assert_not_called()
+    bot.broker.close_position.assert_not_called()
+    assert bot.store.fetch_all("SELECT kind FROM alerts") == []
+    bot.store.close()
+
+
+def test_calculate_risk_budget_counts_pending_buys_with_limit_price(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bot = _make_bot(tmp_path, monkeypatch)
+    account = AccountSnapshot(
+        equity=100_000.0,
+        cash=90_000.0,
+        buying_power=380_000.0,
+        positions={},
+        open_orders=[
+            {
+                "symbol": "AAPL",
+                "side": "buy",
+                "qty": 50.0,
+                "limit_price": 200.0,
+                "legs": [{"side": "sell", "stop_price": 190.0}],
+            }
+        ],
+        daily_start_equity=100_000.0,
+        high_water_mark=100_000.0,
+    )
+    open_risk_pct, available_pct, max_total = bot._calculate_risk_budget(account)
+    assert open_risk_pct == pytest.approx(0.5)  # 50 * (200 - 190) / 100_000 = 0.5%
+    assert available_pct == pytest.approx(max_total - 0.5)
+    bot.store.close()
+
+
+# ---------------------------------------------------------------------------
+# Option B software trailing stop tests
+# ---------------------------------------------------------------------------
+
+def test_trailing_stop_waits_for_breakeven_and_ratchets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bot = _make_bot(tmp_path, monkeypatch)
+    bot.cfg["risk"]["trailing_stop_pct"] = 3.0
+    bot.broker.replace_stop_order = MagicMock()
+
+    def make_snap(cur_price: float, stop_price: float, tp_price: float = 120.0) -> AccountSnapshot:
+        return AccountSnapshot(
+            equity=100_000.0, cash=90_000.0, buying_power=380_000.0,
+            positions={"AAPL": {"qty": 10.0, "avg_entry_price": 100.0, "current_price": cur_price}},
+            open_orders=[
+                {"id": "sl1", "symbol": "AAPL", "side": "sell", "type": "stop", "status": "held", "qty": 10.0, "stop_price": stop_price, "limit_price": None},
+                {"id": "tp1", "symbol": "AAPL", "side": "sell", "type": "limit", "status": "new", "qty": 10.0, "stop_price": None, "limit_price": tp_price},
+            ],
+            daily_start_equity=100_000.0, high_water_mark=100_000.0,
+        )
+
+    # 1. Price at $102 (+2%): 102 * 0.97 = 98.94 < entry $100 -> wait (no tighten)
+    assert bot._update_trailing_stops(make_snap(102.0, 95.0)) is False
+    bot.broker.replace_stop_order.assert_not_called()
+    assert bot._load_trailing_highs() == {"AAPL": 102.0}
+
+    # 2. Price at $105 (+5%): 105 * 0.97 = 101.85 >= 100 -> raises stop 95 -> 101.85
+    assert bot._update_trailing_stops(make_snap(105.0, 95.0)) is True
+    bot.broker.replace_stop_order.assert_called_once_with("sl1", 101.85)
+
+    # 3. Price pulls back to $103 -> high stays $105, stop never lowers
+    bot.broker.replace_stop_order.reset_mock()
+    assert bot._update_trailing_stops(make_snap(103.0, 101.85)) is False
+    bot.broker.replace_stop_order.assert_not_called()
+    assert bot._load_trailing_highs() == {"AAPL": 105.0}
+
+    # 4. Tiny +$0.05 move ($105.05 -> 101.90, < 0.25% step) -> throttled
+    assert bot._update_trailing_stops(make_snap(105.05, 101.85)) is False
+    bot.broker.replace_stop_order.assert_not_called()
+
+    # 5. Price rallies to $108 -> 108 * 0.97 = 104.76 -> raises stop 101.85 -> 104.76
+    assert bot._update_trailing_stops(make_snap(108.0, 101.85)) is True
+    bot.broker.replace_stop_order.assert_called_once_with("sl1", 104.76)
+
+    # 6. Closed position is pruned from trailing_highs
+    empty_snap = AccountSnapshot(100_000.0, 100_000.0, 400_000.0, {}, [], 100_000.0, 100_000.0)
+    assert bot._update_trailing_stops(empty_snap) is False
+    assert bot._load_trailing_highs() == {}
+    bot.store.close()
+
+
+def test_trailing_stop_replace_failure_does_not_pause_and_respects_tp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bot = _make_bot(tmp_path, monkeypatch)
+    bot.cfg["risk"]["trailing_stop_pct"] = 3.0
+
+    snap_tp = AccountSnapshot(
+        equity=100_000.0, cash=90_000.0, buying_power=380_000.0,
+        positions={"AAPL": {"qty": 10.0, "avg_entry_price": 100.0, "current_price": 110.0}},
+        open_orders=[
+            {"id": "sl1", "symbol": "AAPL", "side": "sell", "type": "stop", "status": "held", "qty": 10.0, "stop_price": 95.0, "limit_price": None},
+            {"id": "tp1", "symbol": "AAPL", "side": "sell", "type": "limit", "status": "new", "qty": 10.0, "stop_price": None, "limit_price": 106.0},
+        ],
+        daily_start_equity=100_000.0, high_water_mark=100_000.0,
+    )
+    bot.broker.replace_stop_order = MagicMock()
+    # candidate = 110 * 0.97 = 106.70 >= tp 106.0 -> skipped
+    assert bot._update_trailing_stops(snap_tp) is False
+    bot.broker.replace_stop_order.assert_not_called()
+
+    # Now TP is higher ($120), replace fails -> returns False, bot stays unpaused
+    snap_tp.open_orders[1]["limit_price"] = 120.0
+    bot.broker.replace_stop_order = MagicMock(side_effect=RuntimeError("transient error"))
+    assert bot._update_trailing_stops(snap_tp) is False
+    assert bot.paused is False
     bot.store.close()

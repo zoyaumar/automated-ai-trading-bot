@@ -31,7 +31,7 @@ risk:
   min_reward_to_risk: 1.5
   min_confidence: 0.5
   scale_by_confidence: true
-  trailing_stop_pct: 2        # 0 = disabled, >0 = trailing stop % (e.g., 3.0)
+  trailing_stop_pct: 3        # 0 = disabled, >0 = trailing stop % (activates at breakeven+)
 
 timing:
   skip_first_minutes: 15
@@ -60,7 +60,7 @@ llm:
       base_url: https://integrate.api.nvidia.com/v1
       model: nvidia/nemotron-3-ultra-550b-a55b
       api_key_env: NVIDIA_API_KEY
-  timeout_seconds: 60
+  timeout_seconds: 90
   max_calls_per_day: 100
   monthly_budget_usd: 0
   input_cost_per_mtok: 0

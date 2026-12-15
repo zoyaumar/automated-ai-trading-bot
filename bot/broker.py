@@ -32,6 +32,7 @@ from alpaca.trading.requests import (
     GetPortfolioHistoryRequest,
     LimitOrderRequest,
     MarketOrderRequest,
+    ReplaceOrderRequest,
     StopLossRequest,
     StopOrderRequest,
     TakeProfitRequest,
@@ -46,6 +47,7 @@ CALENDAR_CACHE_DAYS = 60  # how far ahead we fetch and cache
 CALENDAR_REFRESH_SECONDS = 12 * 60 * 60
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 DEAD_ORDER_STATUSES = {"canceled", "expired", "rejected"}
+INACTIVE_ORDER_STATUSES = DEAD_ORDER_STATUSES | {"filled", "replaced", "done_for_day"}
 CANCEL_POLL_ATTEMPTS = 10
 CANCEL_POLL_INTERVAL = 0.3
 UNPROTECTED_RECHECK_DELAY = 1.0
@@ -85,7 +87,7 @@ def _is_retryable(exc: Exception) -> bool:
     return False
 
 
-def _with_retry(fn: Callable[[], T], attempts: int = 3, base_delay: float = 0.5) -> T:
+def _with_retry(fn: Callable[[], T], attempts: int = 3, base_delay: float = 1.0) -> T:
     """Retry transient failures with exponential backoff. Use for reads only.
 
     Note: alpaca-py's client already retries 429/504 internally, so a sustained
@@ -227,6 +229,9 @@ class Broker:
                 "avg_entry_price": float(p.avg_entry_price),
                 "market_value": float(p.market_value),
                 "unrealized_pl": float(p.unrealized_pl),
+                "current_price": (
+                    float(p.current_price) if getattr(p, "current_price", None) else None
+                ),
             }
 
         open_orders = [self._order_to_dict(o) for o in raw_orders]
@@ -252,7 +257,9 @@ class Broker:
         raw_positions = self._read("positions", self._trading.get_all_positions)
         raw_orders = self._read(
             "open orders (flat)",
-            lambda: self._trading.get_orders(self._open_orders_request(nested=False)),
+            lambda: self._trading.get_orders(
+                self._open_orders_request(nested=False, status=QueryOrderStatus.ALL)
+            ),
         )
 
         positions: dict[str, dict[str, Any]] = {}
@@ -262,9 +269,16 @@ class Broker:
                 "avg_entry_price": float(p.avg_entry_price),
                 "market_value": float(p.market_value),
                 "unrealized_pl": float(p.unrealized_pl),
+                "current_price": (
+                    float(p.current_price) if getattr(p, "current_price", None) else None
+                ),
             }
 
-        open_orders = [self._order_to_dict(o) for o in raw_orders]
+        open_orders = [
+            self._order_to_dict(o)
+            for o in raw_orders
+            if str(_enum_val(getattr(o, "status", "")) or "").lower() not in INACTIVE_ORDER_STATUSES
+        ]
 
         equity = float(acct.equity)
         return BrokerAccount(
@@ -457,8 +471,8 @@ class Broker:
         client_order_id is required. Build it deterministically (e.g. symbol +
         signal id + date) so a retry after a timeout can't create a duplicate.
 
-        If trail_percent is provided (>0), the stop loss will trail the price
-        upward by that percentage (Alpaca server-side trailing stop).
+        Note: Alpaca brackets do not support server-side trail_percent; trailing
+        is handled via atomic replace_stop_order() calls after entry fills.
         """
         if not client_order_id:
             raise ValueError("client_order_id is required")
@@ -483,8 +497,6 @@ class Broker:
                 f"0 < stop < entry < target, got stop={stop}, entry={entry}, target={target}"
             )
 
-        # Build request and convert to dict for manual trail_percent injection
-        # (alpaca-py StopLossRequest doesn't yet support trail_percent field)
         request = LimitOrderRequest(
             symbol=symbol,
             qty=whole_qty,
@@ -496,47 +508,33 @@ class Broker:
             stop_loss=StopLossRequest(stop_price=stop),
             take_profit=TakeProfitRequest(limit_price=target),
         )
-        data = request.to_request_fields()
-        if trail_percent is not None:
-            data["stop_loss"]["trail_percent"] = str(trail_percent)
-
-        trail_desc = f", trail {trail_percent}%" if trail_percent else ""
         description = (
             f"bracket order {symbol} BUY {whole_qty} @ {entry} "
-            f"(stop {stop}, target {target}{trail_desc})"
+            f"(stop {stop}, target {target})"
         )
+        return self._submit(request, client_order_id, description)
 
-        # Idempotent submit: check for existing order first, then POST raw dict
-        try:
-            existing = self._lookup_order(client_order_id)
-            if existing is not None:
-                status = str(_enum_val(existing.status)).lower()
-                if status not in DEAD_ORDER_STATUSES:
-                    logger.warning(
-                        "Submit of %s failed (timeout) but order %s exists at broker "
-                        "(status=%s); returning existing order",
-                        description,
-                        client_order_id,
-                        status,
-                    )
-                    return existing
-                logger.error(
-                    "Submit of %s failed (timeout) and existing order %s is %s",
-                    description,
-                    client_order_id,
-                    status,
-                )
-        except (APIError, RequestException):
-            pass  # No existing order, proceed with submit
+    def replace_stop_order(
+        self,
+        order_id: str,
+        new_stop_price: float,
+        client_order_id: str | None = None,
+    ) -> Any:
+        """Atomically update an existing stop order's stop_price on Alpaca.
 
+        If Alpaca rejects or times out, the existing stop remains live untouched.
+        """
+        stop = _round_price(new_stop_price)
+        if stop <= 0:
+            raise ValueError(f"Stop price must be > 0, got {stop}")
+        req = ReplaceOrderRequest(stop_price=stop, client_order_id=client_order_id)
         try:
-            response = self._trading.post("/orders", data)
+            replaced = self._trading.replace_order_by_id(str(order_id), req)
+            logger.info("Replaced stop order %s -> stop_price=%.4f", order_id, stop)
+            return replaced
         except (APIError, RequestException) as exc:
-            logger.error("Failed to submit %s (%s): %s", description, client_order_id, exc)
+            logger.warning("Failed to replace stop order %s to %.4f: %s", order_id, stop, exc)
             raise
-
-        logger.info("Submitted %s (%s)", description, client_order_id)
-        return response
 
     def submit_market_order(
         self,
@@ -695,7 +693,7 @@ class Broker:
         stop_qty: dict[str, float] = {}
         for o in flat:
             status = str(_enum_val(getattr(o, "status", "")) or "").lower()
-            if status in DEAD_ORDER_STATUSES or status == "filled":
+            if status in INACTIVE_ORDER_STATUSES:
                 continue
             if str(_enum_val(o.side) or "").lower() == "sell" and o.stop_price is not None:
                 remaining = max(0.0, float(o.qty or 0) - float(getattr(o, "filled_qty", 0) or 0))
