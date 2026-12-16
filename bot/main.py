@@ -36,7 +36,7 @@ from .prompt import build_prompt, parse_proposals
 from .risk import Proposal, AccountSnapshot, MarketSnapshot, validate, _open_risk
 from .store import Store
 from .llm import get_llm
-from .notify import TelegramClient, HeartbeatMonitor, _e
+from .notify import TelegramClient, HeartbeatMonitor, _e, _fmt_qty, _fmt_price
 
 logger = logging.getLogger(__name__)
 
@@ -1190,18 +1190,25 @@ class TradingBot:
                                 cycle_id, proposal.ticker, account.equity,
                                 getattr(decision, 'open_risk_pct', 0), account.cash, account.buying_power)
 
-                    # Retry on "total open risk" rejection for BUY - give LLM chance to propose CLOSE + BUY swap
-                    if (proposal.action == "BUY" and "total open risk" in reasons.lower()
+                    # Retry on "total open risk" OR "max open positions" rejection for BUY -
+                    # give LLM chance to propose CLOSE + BUY swap
+                    if (proposal.action == "BUY"
+                            and ("total open risk" in reasons.lower()
+                                 or "max open positions" in reasons.lower())
                             and not getattr(self, '_risk_retry_done', False)):
-                        logger.info("Cycle %d: Risk budget full — retrying LLM with budget info for swap", cycle_id)
+                        logger.info("Cycle %d: Budget/slot full — retrying LLM with budget info for swap", cycle_id)
                         self._risk_retry_done = True
                         open_risk_pct, available_pct, max_total_pct = self._calculate_risk_budget(account)
+                        max_positions = self.cfg.get("risk", {}).get("max_open_positions", 5)
+                        current_positions = len(account.positions)
+                        available_slots = max(0, max_positions - current_positions)
                         risk_retry_prompt = (
                             f"{prompt_text}\n\n"
-                            f"IMPORTANT: Your BUY for {proposal.ticker} was REJECTED due to risk budget.\n"
-                            f"Current: {open_risk_pct:.1f}% used / {max_total_pct:.0f}% limit. "
+                            f"IMPORTANT: Your BUY for {proposal.ticker} was REJECTED.\n"
+                            f"Risk budget: {open_risk_pct:.1f}% used / {max_total_pct:.0f}% limit. "
                             f"Available: {available_pct:.1f}% (each trade risks ~2%).\n"
-                            f"You may propose CLOSE for an existing position to free up risk budget, "
+                            f"Position limit: {current_positions}/{max_positions} used ({available_slots} slots available).\n"
+                            f"You may propose CLOSE for an existing position to free up risk budget or a slot, "
                             f"then BUY for a better opportunity. Use CLOSE for positions you want to exit.\n"
                             f"Return ONLY a valid JSON array matching the exact schema."
                         )
@@ -1332,9 +1339,10 @@ class TradingBot:
             self._send_alert("Close Error", f"{ticker}: {type(exc).__name__}: {str(exc)[:300]}")
             return False
 
-        # Market close fills asynchronously; poll briefly so subsequent snapshot sees it settled.
+        # Market close fills asynchronously; poll until the position is actually gone
+        # from the account so subsequent validations see the freed slot.
         sym = ticker.upper()
-        for _ in range(3):
+        for _ in range(10):  # up to ~3s (matches broker's cancel poll timing)
             try:
                 acct = self.broker.get_account(high_water_mark=self.high_water_mark)
                 if sym not in {k.upper() for k in acct.positions}:
@@ -1342,10 +1350,15 @@ class TradingBot:
                     if known is not None and sym in known:
                         known.pop(sym, None)
                         self._save_known_positions(known)
+                    logger.debug("Close for %s confirmed - position removed from account", sym)
                     break
             except Exception:
-                break
-            time.sleep(0.5)
+                pass
+            time.sleep(0.3)
+        else:
+            # Position still showing after polling; log but don't fail - the
+            # subsequent snapshot refresh will catch it on the next cycle.
+            logger.warning("Close for %s submitted but position still visible after polling", sym)
 
         self._send_alert("Position Closing", f"{ticker}: close submitted (LLM CLOSE).")
         return True
@@ -1412,8 +1425,8 @@ class TradingBot:
                         pnl = 0
                         pnl_pct = 0
                     lines.append(
-                        f"{_e(sym)}: <code>{_e(f'{qty:.4f}')}</code> shares @ <code>${_e(f'{avg:.2f}')}</code> | "
-                        f"Market: <code>${_e(f'{mv:.2f}')}</code> | P&L: <code>${_e(f'{pnl:+.2f}')}</code> (<code>{_e(f'{pnl_pct:+.1f}')}%</code>)"
+                        f"{_e(sym)}: <code>{_e(_fmt_qty(qty))}</code> shares @ <code>${_e(_fmt_price(avg))}</code> | "
+                        f"Market: <code>${_e(_fmt_price(mv))}</code> | P&L: <code>${_e(f'{pnl:+.2f}')}</code> (<code>{_e(f'{pnl_pct:+.1f}')}%</code>)"
                     )
                 lines.append(f"\nTotal Equity: <code>${_e(f'{acct.equity:,.2f}')}</code>")
                 lines.append(f"Buying Power: <code>${_e(f'{acct.buying_power:,.2f}')}</code>")

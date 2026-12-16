@@ -68,8 +68,8 @@ def _fmt_qty(qty: float) -> str:
 
 
 def _fmt_price(price: float) -> str:
-    """Format price for display: 2 decimals for >= $1, 4 for < $1 (matches broker rounding)."""
-    if price >= 1:
+    """Format price for display: 2 decimals for >= $0.01, 4 for < $0.01 (matches broker rounding)."""
+    if price >= 0.01:
         return f"{price:,.2f}"
     return f"{price:,.4f}"
 
