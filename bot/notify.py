@@ -61,7 +61,17 @@ def _truncate(text: str, limit: int) -> str:
 
 
 def _fmt_qty(qty: float) -> str:
-    return f"{qty:,.4f}".rstrip("0").rstrip(".")
+    """Format quantity for display: whole shares as int, fractional to 1 decimal."""
+    if qty == int(qty):
+        return f"{int(qty):,}"
+    return f"{qty:,.1f}"
+
+
+def _fmt_price(price: float) -> str:
+    """Format price for display: 2 decimals for >= $1, 4 for < $1 (matches broker rounding)."""
+    if price >= 1:
+        return f"{price:,.2f}"
+    return f"{price:,.4f}"
 
 
 def _fmt_signed_money(value: float) -> str:
@@ -223,9 +233,9 @@ class TelegramClient:
         msg = (
             f"<b>Order placed</b>\n<b>Side:</b> {_e(side)}\n"
             f"<b>Ticker:</b> <code>{_e(ticker)}</code>\n<b>Qty:</b> <code>{_e(_fmt_qty(qty))}</code>\n"
-            f"<b>Entry:</b> <code>${_e(f'{entry:.4f}')}</code>\n"
-            f"<b>Stop:</b> <code>${_e(f'{stop:.4f}')}</code>\n"
-            f"<b>Target:</b> <code>${_e(f'{target:.4f}')}</code>"
+            f"<b>Entry:</b> <code>${_e(_fmt_price(entry))}</code>\n"
+            f"<b>Stop:</b> <code>${_e(_fmt_price(stop))}</code>\n"
+            f"<b>Target:</b> <code>${_e(_fmt_price(target))}</code>"
         )
         return self.send_message(msg)
 
@@ -234,7 +244,7 @@ class TelegramClient:
         msg = (
             f"<b>Order filled</b>\n<b>Side:</b> {_e(side)}\n"
             f"<b>Ticker:</b> <code>{_e(ticker)}</code>\n<b>Qty:</b> <code>{_e(_fmt_qty(qty))}</code>\n"
-            f"<b>Fill price:</b> <code>${_e(f'{filled_price:.4f}')}</code>"
+            f"<b>Fill price:</b> <code>${_e(_fmt_price(filled_price))}</code>"
         )
         return self.send_message(msg)
 

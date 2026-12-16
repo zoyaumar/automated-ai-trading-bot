@@ -1084,9 +1084,14 @@ class TradingBot:
 
         # Calculate risk budget for the prompt
         open_risk_pct, available_pct, max_total_pct = self._calculate_risk_budget(account)
+        max_positions = self.cfg.get("risk", {}).get("max_open_positions", 5)
+        current_positions = len(account.positions)
+        available_slots = max(0, max_positions - current_positions)
+
         risk_budget_lines = [
             f"PORTFOLIO RISK BUDGET: {open_risk_pct:.1f}% used / {max_total_pct:.0f}% limit",
             f"Available for new trades: {available_pct:.1f}% (each trade risks ~2%)",
+            f"POSITION LIMIT: {current_positions}/{max_positions} used ({available_slots} slots available)",
         ]
         if account.positions:
             risk_budget_lines.append("Current positions (risk % = qty × (entry - stop) / equity):")
@@ -1156,10 +1161,11 @@ class TradingBot:
                 )
                 stop_str = f"{proposal.stop_loss_pct:.1f}%" if proposal.stop_loss_pct is not None else "N/A"
                 target_str = f"{proposal.take_profit_pct:.1f}%" if proposal.take_profit_pct is not None else "N/A"
+                conf_str = f"{proposal.confidence:.2f}" if proposal.confidence is not None else "N/A"
                 atr_pct = (market.atr / market.price * 100) if market.price > 0 else 0
-                logger.debug("Cycle %d: Validating %s: action=%s, conf=%.2f, stop=%s, target=%s, "
+                logger.debug("Cycle %d: Validating %s: action=%s, conf=%s, stop=%s, target=%s, "
                             "price=%.2f, atr=%.2f, atr_pct=%.2f%%, earnings=%s, mkt_open=%s",
-                            cycle_id, proposal.ticker, proposal.action, proposal.confidence,
+                            cycle_id, proposal.ticker, proposal.action, conf_str,
                             stop_str, target_str,
                             market.price, market.atr, atr_pct,
                             market.earnings_within_days, market.market_open)
