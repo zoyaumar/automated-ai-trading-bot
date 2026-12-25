@@ -39,6 +39,8 @@ from alpaca.trading.requests import (
 )
 from requests.exceptions import RequestException
 
+from .fractional import is_fractional_qty
+
 logger = logging.getLogger(__name__)
 
 ET = ZoneInfo("America/New_York")
@@ -145,6 +147,7 @@ class Broker:
         self._calendar_cache: list[Calendar] | None = None
         self._calendar_window: tuple[date, date] | None = None
         self._calendar_loaded_at: datetime | None = None
+        self._fractionable_cache: dict[str, bool] = {}
 
     # --- internal helpers ---
 
@@ -514,27 +517,82 @@ class Broker:
         )
         return self._submit(request, client_order_id, description)
 
+    def is_fractionable(self, symbol: str) -> bool:
+        """Check whether Alpaca marks `symbol` as fractionable (cached, fail-closed)."""
+        sym = symbol.strip().upper()
+        if sym in self._fractionable_cache:
+            return self._fractionable_cache[sym]
+        try:
+            asset = self._read(f"asset {sym}", lambda: self._trading.get_asset(sym))
+        except (APIError, RequestException):
+            return False
+        fractionable = bool(getattr(asset, "fractionable", False))
+        self._fractionable_cache[sym] = fractionable
+        return fractionable
+
     def replace_stop_order(
         self,
         order_id: str,
         new_stop_price: float,
         client_order_id: str | None = None,
+        new_qty: float | None = None,
     ) -> Any:
-        """Atomically update an existing stop order's stop_price on Alpaca.
+        """Atomically update an existing stop order's stop_price (and optionally qty).
 
         If Alpaca rejects or times out, the existing stop remains live untouched.
         """
         stop = _round_price(new_stop_price)
         if stop <= 0:
             raise ValueError(f"Stop price must be > 0, got {stop}")
-        req = ReplaceOrderRequest(stop_price=stop, client_order_id=client_order_id)
+        if new_qty is not None and new_qty <= 0:
+            raise ValueError(f"Quantity must be > 0, got {new_qty}")
+        req = ReplaceOrderRequest(
+            qty=new_qty, stop_price=stop, client_order_id=client_order_id
+        )
         try:
             replaced = self._trading.replace_order_by_id(str(order_id), req)
-            logger.info("Replaced stop order %s -> stop_price=%.4f", order_id, stop)
+            logger.info(
+                "Replaced stop order %s -> stop_price=%.4f, qty=%s",
+                order_id, stop, new_qty,
+            )
             return replaced
         except (APIError, RequestException) as exc:
             logger.warning("Failed to replace stop order %s to %.4f: %s", order_id, stop, exc)
             raise
+
+    def submit_limit_order(
+        self,
+        symbol: str,
+        qty: float,
+        side: OrderSide,
+        limit_price: float,
+        client_order_id: str,
+        time_in_force: TimeInForce = TimeInForce.DAY,
+    ) -> Any:
+        """Submit a simple limit order (used for fractional DAY entries)."""
+        if not client_order_id:
+            raise ValueError("client_order_id is required")
+        if qty <= 0:
+            raise ValueError(f"Quantity must be > 0, got {qty}")
+        if is_fractional_qty(qty) and time_in_force != TimeInForce.DAY:
+            raise ValueError(
+                f"Fractional limit orders require TimeInForce.DAY, got {time_in_force}"
+            )
+        limit = _round_price(limit_price)
+        if limit <= 0:
+            raise ValueError(f"Limit price must be > 0, got {limit}")
+
+        request = LimitOrderRequest(
+            symbol=symbol,
+            qty=qty,
+            side=side,
+            time_in_force=time_in_force,
+            limit_price=limit,
+            order_class=OrderClass.SIMPLE,
+            client_order_id=client_order_id,
+        )
+        description = f"limit order {symbol} {_enum_val(side)} {qty} @ {limit} ({_enum_val(time_in_force)})"
+        return self._submit(request, client_order_id, description)
 
     def submit_market_order(
         self,
@@ -574,6 +632,13 @@ class Broker:
         stop = _round_price(stop_price)
         if stop <= 0:
             raise ValueError(f"Stop price must be > 0, got {stop}")
+        # Alpaca rejects GTC for fractional stop orders; always use DAY.
+        if is_fractional_qty(qty) and time_in_force != TimeInForce.DAY:
+            logger.info(
+                "Forcing TimeInForce.DAY for fractional stop order %s (qty=%s)",
+                symbol, qty,
+            )
+            time_in_force = TimeInForce.DAY
 
         request = StopOrderRequest(
             symbol=symbol,
@@ -583,7 +648,7 @@ class Broker:
             stop_price=stop,
             client_order_id=client_order_id,
         )
-        description = f"stop order {symbol} SELL {qty} @ {stop}"
+        description = f"stop order {symbol} SELL {qty} @ {stop} ({_enum_val(time_in_force)})"
         return self._submit(request, client_order_id, description)
 
     def get_peak_equity_from_history(self, period: str = "1A") -> float | None:
@@ -676,6 +741,25 @@ class Broker:
             if q > 0 and stop_qty.get(s, 0.0) < q - qty_tolerance
         )
 
+    def get_open_stop_orders(self, symbol: str | None = None) -> list[dict[str, Any]]:
+        """Return active sell-side stop orders (flat query, includes held legs)."""
+        flat = self._read(
+            f"open stop orders for {symbol}" if symbol else "open orders (flat, all statuses)",
+            lambda: self._trading.get_orders(
+                self._open_orders_request(symbol=symbol, nested=False, status=QueryOrderStatus.ALL)
+            ),
+        )
+        stops: list[dict[str, Any]] = []
+        for o in flat:
+            status = str(_enum_val(getattr(o, "status", "")) or "").lower()
+            if status in INACTIVE_ORDER_STATUSES:
+                continue
+            if str(_enum_val(o.side) or "").lower() == "sell" and o.stop_price is not None:
+                remaining = max(0.0, float(o.qty or 0) - float(getattr(o, "filled_qty", 0) or 0))
+                if remaining > 0:
+                    stops.append(self._order_to_dict(o, include_legs=False))
+        return stops
+
     def get_existing_stop_quantities(self) -> dict[str, float]:
         """Return {symbol: total_stop_qty} for all open sell-side stop orders.
 
@@ -684,21 +768,12 @@ class Broker:
         This can be mocked in tests and used by callers to check if a position
         is already protected before attempting recovery.
         """
-        flat = self._read(
-            "open orders (flat, all statuses)",
-            lambda: self._trading.get_orders(
-                self._open_orders_request(nested=False, status=QueryOrderStatus.ALL)
-            ),
-        )
         stop_qty: dict[str, float] = {}
-        for o in flat:
-            status = str(_enum_val(getattr(o, "status", "")) or "").lower()
-            if status in INACTIVE_ORDER_STATUSES:
-                continue
-            if str(_enum_val(o.side) or "").lower() == "sell" and o.stop_price is not None:
-                remaining = max(0.0, float(o.qty or 0) - float(getattr(o, "filled_qty", 0) or 0))
-                if remaining > 0:
-                    stop_qty[o.symbol] = stop_qty.get(o.symbol, 0.0) + remaining
+        for o in self.get_open_stop_orders():
+            remaining = max(0.0, float(o.get("qty") or 0) - float(o.get("filled_qty") or 0))
+            if remaining > 0:
+                sym = o["symbol"]
+                stop_qty[sym] = stop_qty.get(sym, 0.0) + remaining
         return stop_qty
 
     def reconcile(

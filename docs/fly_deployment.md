@@ -43,7 +43,7 @@ if (Test-Path "$flyPath\fly.exe") {
 ## 2. Login & Create App
 
 ```bash
-cd C:\ZoyaProjects\automated-ai-trading-bot
+cd C:\...\automated-ai-trading-bot
 fly auth login
 fly launch --dockerfile Dockerfile --no-deploy
 ```
@@ -326,7 +326,7 @@ monitoring:
 ## 10. One-Command Deploy (After Initial Setup)
 
 ```powershell
-cd C:\ZoyaProjects\automated-ai-trading-bot && fly deploy && fly logs
+cd C:\...\automated-ai-trading-bot && fly deploy && fly logs
 ```
 
 ---

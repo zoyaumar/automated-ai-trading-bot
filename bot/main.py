@@ -26,11 +26,18 @@ try:
 except ImportError:
     pass
 
-from alpaca.trading.enums import TimeInForce
+from alpaca.trading.enums import OrderSide, TimeInForce
 
 from .config import Settings
 from .broker import Broker, _round_price
+from .capital import apply_capital_cap, capped_equity, compute_exposure
 from .data import DataClient, FredClient, WebSocketStream
+from .fractional import (
+    ensure_fractional_stop,
+    is_fractional_qty,
+    is_past_force_close,
+    is_sub_one_qty,
+)
 from .news import NewsClient
 from .prompt import build_prompt, parse_proposals
 from .risk import Proposal, AccountSnapshot, MarketSnapshot, validate, _open_risk
@@ -163,6 +170,8 @@ class TradingBot:
         self.drawdown_suspended = self.store.get_state("drawdown_suspended") == "1"
         self.high_water_mark = self._load_float_state("high_water_mark")
         self.daily_start_equity = 0.0
+        self._last_real_equity: float | None = None
+        self._last_real_cash: float | None = None
         self._setup_signals()
 
     # --- small helpers ---
@@ -214,8 +223,106 @@ class TradingBot:
         clean = {str(k).upper(): float(v) for k, v in highs.items() if float(v) > 0}
         self.store.set_state("trailing_highs", json.dumps(clean, sort_keys=True))
 
+    def _load_fractional_fill_seqs(self) -> dict[str, int]:
+        raw = self.store.get_state("fractional_fill_seqs")
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict):
+                return {str(k): int(v) for k, v in data.items()}
+        except (ValueError, TypeError):
+            logger.warning("Corrupt fractional_fill_seqs in bot_state; resetting")
+        return {}
+
+    def _save_fractional_fill_seqs(self, seqs: dict[str, int]) -> None:
+        self.store.set_state("fractional_fill_seqs", json.dumps(seqs, sort_keys=True))
+
+    def _get_max_capital_usd(self) -> float | None:
+        raw = self.cfg.get("max_capital_usd")
+        if raw is None:
+            return None
+        val = float(raw)
+        return val if val > 0 else None
+
+    def _clear_capital_cap_state(self) -> None:
+        self.store.set_state("capital_cap_usd", "")
+        self.store.set_state("capital_cap_baseline_equity", "")
+        self.store.set_state("capital_cap_day_date", "")
+        self.store.set_state("capital_cap_day_start_equity", "")
+
+    def _ensure_capital_cap_state(self, acct, open_orders: list[dict]) -> tuple[float, float]:
+        """Ensure persisted baseline & daily start match config `max_capital_usd`.
+
+        Automatically re-baselines when `max_capital_usd` changes, and pauses new
+        entries if current exposure already exceeds a lowered cap.
+
+        Returns `(baseline_real_equity, day_start_cap_equity)`.
+        """
+        cap = self._get_max_capital_usd()
+        assert cap is not None
+        today_str = datetime.now(ET).date().isoformat()
+        stored_cap_raw = self.store.get_state("capital_cap_usd")
+        stored_cap = float(stored_cap_raw) if stored_cap_raw else None
+        stored_baseline_raw = self.store.get_state("capital_cap_baseline_equity")
+        stored_baseline = float(stored_baseline_raw) if stored_baseline_raw else None
+
+        rebaseline = (
+            stored_cap is None
+            or stored_baseline is None
+            or abs(stored_cap - cap) > 1e-9
+        )
+        if rebaseline:
+            baseline = float(acct.equity)
+            eff_start = max(0.0, min(baseline, cap))
+            self.store.set_state("capital_cap_usd", repr(cap))
+            self.store.set_state("capital_cap_baseline_equity", repr(baseline))
+            self.store.set_state("capital_cap_day_date", today_str)
+            self.store.set_state("capital_cap_day_start_equity", repr(eff_start))
+            self.high_water_mark = eff_start
+            self.store.set_state("high_water_mark", repr(self.high_water_mark))
+            logger.info(
+                "Capital cap baselined: max_capital_usd=%.2f, baseline_real_equity=%.2f, eff_start=%.2f",
+                cap, baseline, eff_start,
+            )
+            if stored_cap is not None:
+                self._send_alert(
+                    "Capital Cap Updated",
+                    f"max_capital_usd changed ${stored_cap:,.2f} -> ${cap:,.2f}; re-baselined.",
+                )
+
+            held_value, pending_notional = compute_exposure(acct.positions, open_orders)
+            total_exposure = held_value + pending_notional
+            if total_exposure > cap:
+                self._set_paused(True)
+                self._send_alert(
+                    "Capital Cap Exceeded",
+                    f"Current exposure (${total_exposure:,.2f}) exceeds max_capital_usd (${cap:,.2f}). "
+                    "New orders paused until older positions are closed.",
+                )
+            return baseline, eff_start
+
+        eff_now = capped_equity(float(acct.equity), cap, stored_baseline)
+        day_date = self.store.get_state("capital_cap_day_date")
+        day_start_raw = self.store.get_state("capital_cap_day_start_equity")
+        if day_date != today_str or not day_start_raw:
+            self.store.set_state("capital_cap_day_date", today_str)
+            self.store.set_state("capital_cap_day_start_equity", repr(eff_now))
+            day_start = eff_now
+        else:
+            day_start = float(day_start_raw)
+        return stored_baseline, day_start
+
     def _ensure_high_water_mark(self) -> None:
-        """Rebuild HWM from Alpaca portfolio history if missing (e.g., DB deleted)."""
+        """Rebuild HWM from Alpaca portfolio history if missing (unless capped)."""
+        if self._get_max_capital_usd() is not None:
+            # Never seed a capped budget's HWM from raw full-account portfolio history.
+            return
+        if self.store.get_state("capital_cap_usd"):
+            # Cap was removed from config; clear stale capped baseline/HWM before rebuilding.
+            self._clear_capital_cap_state()
+            self.high_water_mark = 0.0
+            self.store.set_state("high_water_mark", "0.0")
         if self.high_water_mark > 0:
             return
         hist_peak = self.broker.get_peak_equity_from_history()
@@ -276,13 +383,44 @@ class TradingBot:
 
     def _account_snapshot(self) -> AccountSnapshot:
         self._ensure_high_water_mark()
-        acct = self.broker.get_account(high_water_mark=self.high_water_mark)
+        cap = self._get_max_capital_usd()
+        acct = self.broker.get_account(high_water_mark=0.0 if cap is not None else self.high_water_mark)
+        # Get flat orders for risk checks (bracket legs visible as individual orders)
+        flat_acct = self.broker.get_account_flat(high_water_mark=0.0 if cap is not None else self.high_water_mark)
+        self._last_real_equity = acct.equity
+        self._last_real_cash = acct.cash
+
+        if cap is not None:
+            baseline, day_start = self._ensure_capital_cap_state(acct, flat_acct.open_orders)
+            capped = apply_capital_cap(
+                real_equity=acct.equity,
+                real_cash=acct.cash,
+                real_buying_power=acct.buying_power,
+                positions=acct.positions,
+                open_orders=flat_acct.open_orders,
+                cap_usd=cap,
+                baseline_equity=baseline,
+                daily_start_equity=day_start,
+                high_water_mark=self.high_water_mark,
+            )
+            if capped["high_water_mark"] > self.high_water_mark:
+                self.high_water_mark = capped["high_water_mark"]
+                self.store.set_state("high_water_mark", repr(self.high_water_mark))
+            self.daily_start_equity = capped["daily_start_equity"]
+            return AccountSnapshot(
+                equity=capped["equity"],
+                cash=capped["cash"],
+                buying_power=capped["buying_power"],
+                positions=acct.positions,
+                open_orders=flat_acct.open_orders,
+                daily_start_equity=capped["daily_start_equity"],
+                high_water_mark=self.high_water_mark,
+            )
+
         if acct.high_water_mark > self.high_water_mark:
             self.high_water_mark = acct.high_water_mark
             self.store.set_state("high_water_mark", repr(self.high_water_mark))
         self.daily_start_equity = acct.daily_start_equity  # Alpaca's last_equity
-        # Get flat orders for risk checks (bracket legs visible as individual orders)
-        flat_acct = self.broker.get_account_flat(high_water_mark=self.high_water_mark)
         return AccountSnapshot(
             equity=acct.equity,
             cash=acct.cash,
@@ -455,9 +593,11 @@ class TradingBot:
                     continue
 
                 coid = f"{self.cfg['mode']}-rec-{int(time.time())}-{sym}-stop-{self.session_id}"
+                stop_tif = TimeInForce.DAY if is_fractional_qty(qty) else TimeInForce.GTC
                 try:
                     self.broker.submit_stop_order(
-                        symbol=sym, qty=qty, stop_price=stop_price, client_order_id=coid,
+                        symbol=sym, qty=qty, stop_price=stop_price,
+                        client_order_id=coid, time_in_force=stop_tif,
                     )
                     submitted_stops.append(sym)
                     continue
@@ -566,6 +706,70 @@ class TradingBot:
 
     # --- order sync, stale entry cancel, drawdown latch, daily summary ---
 
+    def _attach_fractional_stop(self, buy_row: dict, filled_qty: float) -> bool:
+        """Ensure a DAY SELL STOP covers `filled_qty` for a fractional BUY order."""
+        sym = str(buy_row["ticker"]).upper()
+        buy_coid = str(buy_row.get("client_order_id") or "")
+        stop_price = buy_row.get("stop_price")
+        if stop_price is None:
+            stop_price = self.store.get_latest_stop_for_symbol(sym)
+        if stop_price is None or float(stop_price) <= 0:
+            self._send_alert(
+                "Fractional Stop Error",
+                f"{sym}: missing stop_price for filled fractional qty {_fmt_qty(filled_qty)}",
+            )
+            return False
+
+        exec_cfg = self.cfg.get("execution", {})
+        qty_decimals = int(exec_cfg.get("fractional_qty_decimals", 4))
+        seqs = self._load_fractional_fill_seqs()
+        prev_seq = seqs.get(buy_coid, 0)
+
+        res = ensure_fractional_stop(
+            broker=self.broker,
+            mode=self.cfg["mode"],
+            symbol=sym,
+            buy_coid=buy_coid,
+            filled_qty=filled_qty,
+            stop_price=float(stop_price),
+            prev_fill_seq=prev_seq,
+            qty_decimals=qty_decimals,
+        )
+        if not res.ok:
+            self._send_alert(
+                "Fractional Stop Error",
+                f"{sym}: failed to attach DAY stop for {_fmt_qty(filled_qty)} ({res.error})",
+            )
+            return False
+
+        if res.fill_seq != prev_seq:
+            seqs[buy_coid] = res.fill_seq
+            self._save_fractional_fill_seqs(seqs)
+
+        if res.client_order_id:
+            try:
+                self.store.insert_order(
+                    cycle_id=int(buy_row["cycle_id"]),
+                    ticker=sym,
+                    side="SELL",
+                    order_type="stop",
+                    qty=filled_qty,
+                    limit_price=None,
+                    stop_price=float(stop_price),
+                    take_profit_price=None,
+                    client_order_id=res.client_order_id,
+                    status="submitted",
+                )
+            except Exception:
+                logger.exception("Failed to record fractional stop %s in store", res.client_order_id)
+
+        if res.action in ("replaced", "canceled_resubmitted"):
+            self._send_alert(
+                "Stop Resized",
+                f"{sym}: fractional DAY stop updated ({res.action}) for qty {_fmt_qty(filled_qty)} @ ${_fmt_price(float(stop_price))}",
+            )
+        return True
+
     def _sync_orders(self) -> None:
         """Sync submitted orders with Alpaca to record fills, stop-live time, and cancellations."""
         submitted = self.store.get_orders_by_status("submitted")
@@ -584,7 +788,22 @@ class TradingBot:
 
             raw_status = getattr(order, "status", None)
             status = str(getattr(raw_status, "value", raw_status) or "").lower()
+            side_upper = str(row.get("side") or "").upper()
             partial_fill_qty = float(getattr(order, "filled_qty", None) or 0.0)
+            row_is_fractional = side_upper == "BUY" and is_sub_one_qty(row.get("qty") or 0.0)
+
+            # Handle partial fills on fractional BUY orders right away so the stop grows.
+            if row_is_fractional and status == "partially_filled" and partial_fill_qty > 0:
+                stop_ok = self._attach_fractional_stop(row, partial_fill_qty)
+                known = self._load_known_positions() or {}
+                known[str(row["ticker"]).upper()] = partial_fill_qty
+                self._save_known_positions(known)
+                if not stop_ok:
+                    self._emergency_close_unprotected(
+                        str(row["ticker"]).upper(), [], "Partial fill stop attach failed"
+                    )
+                continue
+
             if status == "filled" or (status in ("canceled", "expired") and partial_fill_qty > 0):
                 filled_at_obj = getattr(order, "filled_at", None)
                 filled_at = (
@@ -594,30 +813,51 @@ class TradingBot:
                 )
                 filled_qty = float(getattr(order, "filled_qty", None) or row.get("qty") or 0.0)
                 filled_price = float(
-                    getattr(order, "filled_avg_price", None) or row.get("limit_price") or 0.0
+                    getattr(order, "filled_avg_price", None) or row.get("limit_price") or row.get("stop_price") or 0.0
                 )
 
+                if side_upper == "SELL":
+                    self.store.update_order_fill(str(coid), filled_at=filled_at, stop_live_at=None)
+                    known = self._load_known_positions() or {}
+                    sym_u = str(row["ticker"]).upper()
+                    remaining = max(0.0, float(known.get(sym_u, 0.0)) - filled_qty)
+                    if remaining <= 1e-6:
+                        known.pop(sym_u, None)
+                    else:
+                        known[sym_u] = remaining
+                    self._save_known_positions(known)
+                    self.notify.send_order_filled(str(row["ticker"]), side_upper, filled_qty, filled_price)
+                    continue
+
                 stop_live_at: str | None = None
-                legs = getattr(order, "legs", None) or []
-                for leg in legs:
-                    leg_stop = getattr(leg, "stop_price", None)
-                    leg_status = str(
-                        getattr(getattr(leg, "status", None), "value", getattr(leg, "status", ""))
-                    ).lower()
-                    if leg_stop is not None and leg_status not in ("canceled", "expired", "rejected"):
+                if row_is_fractional:
+                    if self._attach_fractional_stop(row, filled_qty):
                         stop_live_at = self.store.now_iso()
-                        break
-                if stop_live_at is None:
-                    if flat_stops is None:
-                        flat_acct = self.broker.get_account_flat(high_water_mark=self.high_water_mark)
-                        flat_stops = {
-                            str(o.get("symbol")).upper()
-                            for o in flat_acct.open_orders
-                            if str(o.get("side", "")).lower() == "sell"
-                            and o.get("stop_price") is not None
-                        }
-                    if str(row["ticker"]).upper() in flat_stops:
-                        stop_live_at = self.store.now_iso()
+                    else:
+                        self._emergency_close_unprotected(
+                            str(row["ticker"]).upper(), [], "Fractional stop attach failed"
+                        )
+                else:
+                    legs = getattr(order, "legs", None) or []
+                    for leg in legs:
+                        leg_stop = getattr(leg, "stop_price", None)
+                        leg_status = str(
+                            getattr(getattr(leg, "status", None), "value", getattr(leg, "status", ""))
+                        ).lower()
+                        if leg_stop is not None and leg_status not in ("canceled", "expired", "rejected"):
+                            stop_live_at = self.store.now_iso()
+                            break
+                    if stop_live_at is None:
+                        if flat_stops is None:
+                            flat_acct = self.broker.get_account_flat(high_water_mark=self.high_water_mark)
+                            flat_stops = {
+                                str(o.get("symbol")).upper()
+                                for o in flat_acct.open_orders
+                                if str(o.get("side", "")).lower() == "sell"
+                                and o.get("stop_price") is not None
+                            }
+                        if str(row["ticker"]).upper() in flat_stops:
+                            stop_live_at = self.store.now_iso()
 
                 self.store.update_order_fill(
                     str(coid), filled_at=filled_at, stop_live_at=stop_live_at
@@ -628,8 +868,9 @@ class TradingBot:
                 self.notify.send_order_filled(
                     str(row["ticker"]), str(row["side"]), filled_qty, filled_price
                 )
-            elif status in ("canceled", "expired", "rejected"):
-                self.store.update_order_status(str(coid), status)
+            elif status in ("canceled", "expired", "rejected", "replaced"):
+                mapped = "canceled" if status == "replaced" else status
+                self.store.update_order_status(str(coid), mapped)
                 if status == "rejected":
                     self._send_alert(
                         "Order Rejected", f"{row['ticker']} ({coid}) was rejected by broker."
@@ -845,6 +1086,84 @@ class TradingBot:
         if changed:
             self._save_trailing_highs(highs)
         return replaced_any
+
+    def _run_fractional_monitor(self) -> None:
+        """Fast monitor for intraday fractional trades: fill sync, TP, and EOD force-close.
+
+        Does zero REST calls when there are no pending fractional BUYs or open
+        fractional positions.
+        """
+        submitted = self.store.get_orders_by_status("submitted")
+        has_pending_frac_buy = any(
+            str(r.get("side") or "").upper() == "BUY" and is_sub_one_qty(r.get("qty") or 0.0)
+            for r in submitted
+        )
+        if has_pending_frac_buy:
+            self._sync_orders()
+
+        known = self._load_known_positions() or {}
+        frac_syms = sorted(s for s, q in known.items() if is_sub_one_qty(q))
+        if not frac_syms:
+            return
+
+        clock = self.broker.get_clock()
+        if not clock.is_open:
+            return
+
+        exec_cfg = self.cfg.get("execution", {})
+        force_close_et = str(exec_cfg.get("fractional_force_close_time_et", "15:50"))
+        cal = self.broker.get_market_calendar()
+        close_time_et = None if cal.error else cal.close_time
+
+        if is_past_force_close(datetime.now(ET), force_close_et, close_time_et):
+            for sym in frac_syms:
+                try:
+                    self.broker.close_position(sym)
+                    known.pop(sym, None)
+                    self._save_known_positions(known)
+                    self._send_alert(
+                        "Fractional EOD Close",
+                        f"{sym}: force-closed intraday fractional position before close ({force_close_et} ET).",
+                    )
+                except Exception as exc:
+                    logger.exception("Intraday fractional force-close failed for %s", sym)
+                    self._send_alert(
+                        "Fractional EOD Close Failed",
+                        f"{sym}: could not force-close fractional position ({type(exc).__name__}: {str(exc)[:200]})",
+                    )
+            return
+
+        # Client-side take-profit using live WebSocket quotes (skip stale quotes).
+        max_age = float(self.cfg.get("timing", {}).get("max_data_age_seconds", 120))
+        for sym in frac_syms:
+            target = self.store.get_latest_target_for_symbol(sym)
+            if target is None or target <= 0:
+                continue
+            quote = self.ws.get_quote(sym)
+            if not quote:
+                continue
+            age = self.ws.quote_age_seconds(sym)
+            if not (age <= max_age):
+                logger.debug("Skipping fractional TP check for %s: stale quote (%.1fs)", sym, age)
+                continue
+            bid = float(quote.get("bid_price") or 0.0)
+            if bid <= 0 or bid < target:
+                continue
+
+            try:
+                self.broker.close_position(sym)
+                known.pop(sym, None)
+                self._save_known_positions(known)
+                self._send_alert(
+                    "Take Profit",
+                    f"{sym}: client-side TP triggered (bid ${_fmt_price(bid)} >= target ${_fmt_price(target)}).",
+                )
+            except Exception as exc:
+                logger.exception("Client-side TP close failed for %s", sym)
+                self._send_alert(
+                    "Take Profit Close Failed",
+                    f"{sym}: TP triggered at ${_fmt_price(bid)} but close failed ({type(exc).__name__}: {str(exc)[:200]})",
+                )
 
     def _run_safety_checks(self) -> None:
         """Run periodic safety checks (orders, stale entries, drawdown, stops)."""
@@ -1291,21 +1610,44 @@ class TradingBot:
         # Apply entry limit buffer (small % above the ask so the limit order is more likely to fill)
         entry_buffer_pct = self.cfg.get("execution", {}).get("entry_limit_buffer_pct", 0.0)
         buffered_entry = _round_price(decision.entry * (1 + entry_buffer_pct / 100.0))
-        try:
-            order = self.broker.submit_bracket_order(
-                symbol=ticker,
-                qty=decision.shares,
-                entry_price=buffered_entry,
-                stop_price=decision.stop,
-                target_price=decision.target,
-                client_order_id=client_order_id,
-                time_in_force=TimeInForce.GTC,
-                trail_percent=trail_percent,
-            )
-        except Exception as exc:
-            logger.exception("Bracket order failed for %s", ticker)
-            self._send_alert("Order Error", f"{ticker}: {type(exc).__name__}: {str(exc)[:300]}")
-            return False
+        use_fractional = is_sub_one_qty(decision.shares)
+        if use_fractional:
+            if not self.cfg.get("execution", {}).get("allow_fractional_shares", True):
+                logger.info("Skipping fractional BUY %s (qty=%s): allow_fractional_shares is false", ticker, decision.shares)
+                return False
+            if not self.broker.is_fractionable(ticker):
+                logger.warning("Skipping fractional BUY %s: asset is not fractionable", ticker)
+                self._send_alert("Order Blocked", f"{ticker}: not fractionable; skipping fractional BUY.")
+                return False
+            try:
+                order = self.broker.submit_limit_order(
+                    symbol=ticker,
+                    qty=decision.shares,
+                    side=OrderSide.BUY,
+                    limit_price=buffered_entry,
+                    client_order_id=client_order_id,
+                    time_in_force=TimeInForce.DAY,
+                )
+            except Exception as exc:
+                logger.exception("Fractional DAY limit order failed for %s", ticker)
+                self._send_alert("Order Error", f"{ticker}: {type(exc).__name__}: {str(exc)[:300]}")
+                return False
+        else:
+            try:
+                order = self.broker.submit_bracket_order(
+                    symbol=ticker,
+                    qty=decision.shares,
+                    entry_price=buffered_entry,
+                    stop_price=decision.stop,
+                    target_price=decision.target,
+                    client_order_id=client_order_id,
+                    time_in_force=TimeInForce.GTC,
+                    trail_percent=trail_percent,
+                )
+            except Exception as exc:
+                logger.exception("Bracket order failed for %s", ticker)
+                self._send_alert("Order Error", f"{ticker}: {type(exc).__name__}: {str(exc)[:300]}")
+                return False
 
         try:
             self.store.insert_order(
@@ -1428,7 +1770,13 @@ class TradingBot:
                         f"{_e(sym)}: <code>{_e(_fmt_qty(qty))}</code> shares @ <code>${_e(_fmt_price(avg))}</code> | "
                         f"Market: <code>${_e(_fmt_price(mv))}</code> | P&L: <code>${_e(f'{pnl:+.2f}')}</code> (<code>{_e(f'{pnl_pct:+.1f}')}%</code>)"
                     )
-                lines.append(f"\nTotal Equity: <code>${_e(f'{acct.equity:,.2f}')}</code>")
+                cap = self._get_max_capital_usd()
+                if cap is not None:
+                    lines.append(f"\nBot Budget Equity: <code>${_e(f'{acct.equity:,.2f}')}</code> (cap <code>${_e(f'{cap:,.2f}')}</code>)")
+                    if self._last_real_equity is not None:
+                        lines.append(f"Account Equity: <code>${_e(f'{self._last_real_equity:,.2f}')}</code>")
+                else:
+                    lines.append(f"\nTotal Equity: <code>${_e(f'{acct.equity:,.2f}')}</code>")
                 lines.append(f"Buying Power: <code>${_e(f'{acct.buying_power:,.2f}')}</code>")
                 self.notify.send_message("\n".join(lines))
         else:
@@ -1504,9 +1852,11 @@ class TradingBot:
 
         cycle_seconds = float(self.cfg["cycle_minutes"]) * 60
         safety_seconds = float(self.cfg.get("safety_check_minutes", 5)) * 60
+        frac_monitor_seconds = float(self.cfg.get("execution", {}).get("fractional_monitor_seconds", 12))
         heartbeat_seconds = float(self.cfg["monitoring"].get("heartbeat_minutes", 5)) * 60
         next_cycle = time.monotonic()
         next_safety = time.monotonic() + safety_seconds
+        next_frac_monitor = time.monotonic() + frac_monitor_seconds
         next_heartbeat = time.monotonic()
 
         while not self._stop_event.is_set():
@@ -1521,6 +1871,16 @@ class TradingBot:
                         "Cycle Error", f"{type(exc).__name__}: {str(exc)[:500]}"
                     )
                 next_cycle = time.monotonic() + cycle_seconds
+
+            if time.monotonic() >= next_frac_monitor:
+                try:
+                    self._run_fractional_monitor()
+                except Exception as exc:
+                    logger.exception("Fractional monitor failed")
+                    self._send_alert(
+                        "Fractional Monitor Error", f"{type(exc).__name__}: {str(exc)[:500]}"
+                    )
+                next_frac_monitor = time.monotonic() + frac_monitor_seconds
 
             if time.monotonic() >= next_safety:
                 try:

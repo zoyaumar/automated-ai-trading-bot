@@ -81,6 +81,12 @@ class NewsConfig(BaseModel):
 
 class ExecutionConfig(BaseModel):
     entry_limit_buffer_pct: float = Field(ge=0)
+    allow_fractional_shares: bool = True
+    fractional_qty_decimals: int = Field(ge=1, le=9, default=4)
+    min_order_notional_usd: float = Field(gt=0, default=1.0)
+    fractional_hold_mode: str = Field(default="intraday", pattern="^intraday$")
+    fractional_force_close_time_et: str = Field(default="15:50", pattern=r"^\d{2}:\d{2}$")
+    fractional_monitor_seconds: int = Field(ge=1, le=60, default=12)
 
 
 class MonitoringConfig(BaseModel):
@@ -92,6 +98,7 @@ class BotConfig(BaseModel):
     mode: str = Field(pattern="^(paper|live)$")
     cycle_minutes: int = Field(ge=1)
     safety_check_minutes: int = Field(ge=1)
+    max_capital_usd: float | None = Field(default=None, gt=0)
     watchlist: list[str]
     risk: RiskConfig
     timing: TimingConfig

@@ -65,7 +65,7 @@ CREATE TABLE IF NOT EXISTS decisions (
     cycle_id INTEGER NOT NULL,
     ticker TEXT NOT NULL,
     approved INTEGER NOT NULL,
-    shares INTEGER,
+    shares REAL,
     entry_price REAL,
     stop_price REAL,
     target_price REAL,
@@ -321,7 +321,7 @@ class Store:
             return cur.lastrowid
 
     def insert_decision(self, cycle_id: int, ticker: str, approved: bool,
-                        shares: int | None, entry_price: float | None,
+                        shares: float | None, entry_price: float | None,
                         stop_price: float | None, target_price: float | None,
                         reason: str, config_hash: str) -> int:
         with self.transaction() as conn:
@@ -477,6 +477,28 @@ class Store:
                 (symbol,),
             ).fetchone()
             return float(row["stop_price"]) if row else None
+
+    def get_latest_target_for_symbol(self, symbol: str) -> float | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT take_profit_price FROM orders "
+                "WHERE UPPER(ticker)=UPPER(?) AND side='BUY' "
+                "AND status IN ('submitted', 'filled') AND take_profit_price IS NOT NULL "
+                "ORDER BY id DESC LIMIT 1",
+                (symbol,),
+            ).fetchone()
+            return float(row["take_profit_price"]) if row else None
+
+    def get_latest_buy_order_for_symbol(self, symbol: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM orders "
+                "WHERE UPPER(ticker)=UPPER(?) AND side='BUY' "
+                "AND status IN ('submitted', 'filled') "
+                "ORDER BY id DESC LIMIT 1",
+                (symbol,),
+            ).fetchone()
+            return dict(row) if row else None
 
     def get_tracked_client_order_ids(self) -> set[str]:
         with self._lock:

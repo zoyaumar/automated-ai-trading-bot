@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from decimal import Decimal, ROUND_DOWN
 from typing import Any, Iterable
+
+from .fractional import floor_qty
 
 
 @dataclass
@@ -56,7 +59,7 @@ class MarketSnapshot:
 @dataclass
 class Decision:
     approved: bool
-    shares: int | None = None
+    shares: float | None = None
     entry: float | None = None
     stop: float | None = None
     target: float | None = None
@@ -243,16 +246,22 @@ def check_stop_and_target_bounds(proposal: Proposal, entry_price: float, atr: fl
 def size_position(proposal: Proposal, equity: float, atr: float, entry_price: float,
                   max_risk_per_trade_pct: float, max_position_pct: float,
                   reasons: list[str] | None = None,
-                  scale_by_confidence: bool = True) -> tuple[bool, int | None, float | None,
-                                                             float | None, float | None,
-                                                             list[str] | None]:
-    """shares = floor((equity * risk_pct) / (entry - stop)), capped at max_position_pct.
+                  scale_by_confidence: bool = True,
+                  allow_fractional_shares: bool = True,
+                  fractional_qty_decimals: int = 4,
+                  min_order_notional_usd: float = 1.0) -> tuple[bool, float | None, float | None,
+                                                                 float | None, float | None,
+                                                                 list[str] | None]:
+    """Compute position size capped by risk and max_position_pct using Decimal math.
 
     Levels are rounded the way the broker will round them first, and risk is sized
-    from the rounded stop distance.
+    from the rounded stop distance. If `scale_by_confidence` is True and
+    proposal.confidence is set, the raw size is multiplied by confidence.
 
-    If scale_by_confidence is True and proposal.confidence is set, the position
-    size is multiplied by the confidence (so 0.5 confidence = half size).
+    Rules:
+    - raw_shares >= 1: floor to a whole integer (never return non-integer >= 1).
+    - 0 < raw_shares < 1: require allow_fractional_shares=True, floor down to
+      `fractional_qty_decimals`, and skip if notional < min_order_notional_usd.
     """
     if proposal.action != "BUY":
         return True, None, None, None, None, reasons
@@ -271,17 +280,37 @@ def size_position(proposal: Proposal, equity: float, atr: float, entry_price: fl
             f"levels invalid after rounding: stop={stop}, entry={entry}, target={target}",
         )
 
-    risk_per_share = entry - stop
-    risk_shares = math.floor((equity * (max_risk_per_trade_pct / 100)) / risk_per_share)
-    position_cap_shares = math.floor(equity * (max_position_pct / 100) / entry)
-    shares = min(risk_shares, position_cap_shares)
+    d_equity = Decimal(str(equity))
+    d_entry = Decimal(str(entry))
+    d_stop = Decimal(str(stop))
+    d_risk_per_share = d_entry - d_stop
+    risk_shares = (d_equity * (Decimal(str(max_risk_per_trade_pct)) / Decimal("100"))) / d_risk_per_share
+    position_cap_shares = (d_equity * (Decimal(str(max_position_pct)) / Decimal("100"))) / d_entry
+    raw_shares = min(risk_shares, position_cap_shares)
 
-    # Scale by confidence if enabled and available
     if scale_by_confidence and proposal.confidence is not None:
-        shares = math.floor(shares * proposal.confidence)
+        raw_shares = raw_shares * Decimal(str(proposal.confidence))
 
-    if shares <= 0:
+    if raw_shares <= 0:
         return False, None, None, None, None, _reasons_list(reasons, "computed shares <= 0")
+
+    shares: float
+    if raw_shares >= Decimal("1"):
+        shares = float(raw_shares.to_integral_value(rounding=ROUND_DOWN))
+    else:
+        if not allow_fractional_shares:
+            return False, None, None, None, None, _reasons_list(
+                reasons, f"computed shares {float(raw_shares):.4f} < 1 and allow_fractional_shares is false"
+            )
+        shares = floor_qty(raw_shares, fractional_qty_decimals)
+        if shares <= 0:
+            return False, None, None, None, None, _reasons_list(reasons, "computed shares <= 0")
+
+    notional = Decimal(str(shares)) * d_entry
+    if notional < Decimal(str(min_order_notional_usd)):
+        return False, None, None, None, None, _reasons_list(
+            reasons, f"order notional ${float(notional):.2f} < min_order_notional_usd ${min_order_notional_usd:.2f}"
+        )
     return True, shares, entry, stop, target, reasons
 
 
@@ -319,7 +348,7 @@ def check_portfolio_limits(proposal: Proposal, account: AccountSnapshot,
     return True, reasons
 
 
-def check_cash_floor(proposal: Proposal, account: AccountSnapshot, shares: int,
+def check_cash_floor(proposal: Proposal, account: AccountSnapshot, shares: float,
                      entry_price: float, min_cash_pct: float,
                      reasons: list[str] | None = None) -> tuple[bool, list[str] | None]:
     if proposal.action != "BUY" or shares is None:
@@ -335,7 +364,7 @@ def check_cash_floor(proposal: Proposal, account: AccountSnapshot, shares: int,
     return True, reasons
 
 
-def check_buying_power(proposal: Proposal, account: AccountSnapshot, shares: int,
+def check_buying_power(proposal: Proposal, account: AccountSnapshot, shares: float,
                        entry_price: float, reasons: list[str] | None = None
                        ) -> tuple[bool, list[str] | None]:
     if proposal.action != "BUY" or shares is None:
@@ -449,6 +478,7 @@ def validate(proposal: Proposal, account: AccountSnapshot, market: MarketSnapsho
     risk_cfg = config.get("risk", {})
     timing_cfg = config.get("timing", {})
     news_cfg = config.get("news", {})
+    exec_cfg = config.get("execution", {})
 
     ok, reasons = check_schema_and_whitelist(
         proposal, config.get("watchlist", []), reasons, held=account.positions.keys()
@@ -521,6 +551,9 @@ def validate(proposal: Proposal, account: AccountSnapshot, market: MarketSnapsho
         risk_cfg.get("max_position_pct", 15),
         reasons,
         scale_by_confidence=risk_cfg.get("scale_by_confidence", True),
+        allow_fractional_shares=bool(exec_cfg.get("allow_fractional_shares", True)),
+        fractional_qty_decimals=int(exec_cfg.get("fractional_qty_decimals", 4)),
+        min_order_notional_usd=float(exec_cfg.get("min_order_notional_usd", 1.0)),
     )
     if not ok_sizing or shares is None or entry is None or stop is None:
         return Decision(approved=False, reasons=reasons or ["sizing failed"])

@@ -61,10 +61,10 @@ def _truncate(text: str, limit: int) -> str:
 
 
 def _fmt_qty(qty: float) -> str:
-    """Format quantity for display: whole shares as int, fractional to 1 decimal."""
+    """Format quantity for display: whole shares as int, fractional up to 4 decimals."""
     if qty == int(qty):
         return f"{int(qty):,}"
-    return f"{qty:,.1f}"
+    return f"{qty:,.4f}".rstrip("0").rstrip(".")
 
 
 def _fmt_price(price: float) -> str:

@@ -135,6 +135,7 @@ def test_sizing_zero_shares() -> None:
         Proposal(action="BUY", ticker="AAPL", stop_loss_pct=8, take_profit_pct=10),
         equity=100.0, atr=5.0, entry_price=150.0,
         max_risk_per_trade_pct=2, max_position_pct=15,
+        allow_fractional_shares=False,
     )
     assert ok is False
 

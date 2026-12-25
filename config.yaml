@@ -1,6 +1,7 @@
 mode: paper            # paper | live
 cycle_minutes: 30
 safety_check_minutes: 5
+max_capital_usd: null  # null = use full account; e.g. 300 caps bot to $300 (profits stay outside cap)
 watchlist:
   - MSFT
   - AAPL
@@ -68,6 +69,12 @@ llm:
 
 execution:
   entry_limit_buffer_pct: 0.1
+  allow_fractional_shares: true     # set false to disable fractional (<1 share) trades
+  fractional_qty_decimals: 4        # round qty DOWN to this many decimals
+  min_order_notional_usd: 1.0       # skip orders below this dollar value
+  fractional_hold_mode: intraday    # only intraday is supported (force-close before close)
+  fractional_force_close_time_et: "15:50"
+  fractional_monitor_seconds: 12    # poll open fractional BUYs & client-side TP
 
 monitoring:
   heartbeat_minutes: 5
