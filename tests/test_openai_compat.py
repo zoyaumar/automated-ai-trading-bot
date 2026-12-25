@@ -178,3 +178,35 @@ def test_retry_after_capped_at_60():
             llm.propose(system="sys", user="user")
 
     assert captured['value'] == "3600", "Server sent 3600 (server bug)"
+
+
+def test_max_tokens_and_reasoning_effort_sent_when_set():
+    llm = _make_llm(max_tokens=16384, reasoning_effort="high")
+    success_resp = _make_success_response()
+    with patch("bot.llm.openai_compat.requests.post", return_value=success_resp) as mock_post:
+        llm.propose(system="sys", user="user")
+    payload = mock_post.call_args.kwargs["json"]
+    assert payload["max_tokens"] == 16384
+    assert payload["reasoning_effort"] == "high"
+
+
+def test_max_tokens_and_reasoning_effort_omitted_when_unset():
+    llm = _make_llm()
+    success_resp = _make_success_response()
+    with patch("bot.llm.openai_compat.requests.post", return_value=success_resp) as mock_post:
+        llm.propose(system="sys", user="user")
+    payload = mock_post.call_args.kwargs["json"]
+    assert "max_tokens" not in payload
+    assert "reasoning_effort" not in payload
+
+
+def test_truncated_response_logs_warning(caplog):
+    llm = _make_llm(max_tokens=3072)
+    resp = _make_response(200, {
+        "choices": [{"message": {"content": "[{"}, "finish_reason": "length"}],
+        "usage": {"prompt_tokens": 100, "completion_tokens": 3072},
+    })
+    with patch("bot.llm.openai_compat.requests.post", return_value=resp):
+        with caplog.at_level("WARNING"):
+            llm.propose(system="sys", user="user")
+    assert any("finish_reason=length" in rec.message for rec in caplog.records)

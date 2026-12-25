@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import re
 from collections import Counter
+from datetime import datetime
 from typing import Any, Iterable, Literal
 
 from pydantic import (
@@ -201,10 +202,38 @@ def _neutralize_untrusted(text: str) -> str:
     return text.replace("<", "\u2039").replace(">", "\u203a")
 
 
+def format_time_block(
+    now_et: datetime,
+    *,
+    is_early_close: bool = False,
+    close_time: str | None = None,
+    early_close_reason: str | None = None,
+    calendar_error: str | None = None,
+) -> str:
+    """Format Eastern Time session context for the LLM prompt."""
+    time_str = now_et.strftime("%I:%M %p ET").lstrip("0")
+    date_str = now_et.strftime("%Y-%m-%d")
+    day_str = now_et.strftime("%A")
+    if calendar_error:
+        half_day = "Unknown (calendar lookup failed)"
+    elif is_early_close:
+        detail = early_close_reason or (f"close at {close_time} ET" if close_time else "early close")
+        half_day = f"Yes ({detail})"
+    else:
+        half_day = "No"
+    return "\n".join([
+        f"Current time: {time_str}",
+        f"Day of week: {day_str}",
+        f"Date: {date_str}",
+        f"Half-day (early close): {half_day}",
+    ])
+
+
 def build_prompt(system_prompt: str, market_block: str, holdings_block: str,
                  news_block: str | None,
                  watchlist: list[str] | None = None,
-                 risk: dict[str, Any] | None = None) -> str:
+                 risk: dict[str, Any] | None = None,
+                 time_block: str | None = None) -> str:
     """Assemble the full prompt sent to the LLM.
 
     Pass the same watchlist to parse_proposals(allowed_tickers=...) so the
@@ -227,7 +256,10 @@ def build_prompt(system_prompt: str, market_block: str, holdings_block: str,
     )
 
     has_holdings = bool(holdings_block.strip())
-    parts: list[str] = [system_prompt.strip(), "", "=== MARKET DATA ===", market_block.strip()]
+    parts: list[str] = [system_prompt.strip()]
+    if time_block and time_block.strip():
+        parts += ["", "=== SESSION TIME ===", time_block.strip()]
+    parts += ["", "=== MARKET DATA ===", market_block.strip()]
     if has_holdings:
         parts += ["", "=== CURRENT HOLDINGS ===", holdings_block.strip()]
     if news_block and news_block.strip():

@@ -22,6 +22,8 @@ class LLMProviderConfig(BaseModel):
     base_url: str
     model: str
     api_key_env: str
+    max_tokens: int | None = Field(default=None, ge=1)
+    reasoning_effort: str | None = None
 
 
 class LLMConfig(BaseModel):

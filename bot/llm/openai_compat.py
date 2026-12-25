@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import random
 import threading
@@ -12,6 +13,8 @@ import requests
 
 from .base import LLMInterface, LLMResult
 
+logger = logging.getLogger(__name__)
+
 
 class OpenAICompatLLM(LLMInterface):
     def __init__(
@@ -19,7 +22,8 @@ class OpenAICompatLLM(LLMInterface):
         timeout_seconds: int = 60, max_retries: int = 2,
         temperature: float = 0.2, max_calls_per_day: int | None = None,
         input_cost_per_mtok: float = 0.0, output_cost_per_mtok: float = 0.0,
-        monthly_budget_usd: float = 0.0,
+        monthly_budget_usd: float = 0.0, max_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -32,6 +36,8 @@ class OpenAICompatLLM(LLMInterface):
         self.input_cost_per_mtok = input_cost_per_mtok
         self.output_cost_per_mtok = output_cost_per_mtok
         self.monthly_budget_usd = monthly_budget_usd
+        self.max_tokens = max_tokens
+        self.reasoning_effort = reasoning_effort
         self.call_count: int = 0
         self.total_input_tokens: int = 0
         self.total_output_tokens: int = 0
@@ -119,12 +125,19 @@ class OpenAICompatLLM(LLMInterface):
             if not isinstance(message, dict):
                 raise RuntimeError("Malformed LLM response: 'message' is not an object")
             text = message.get("content")
+            finish_reason = choices[0].get("finish_reason")
         except (KeyError, IndexError, ValueError, AttributeError) as exc:
             raise RuntimeError(f"Malformed LLM response: {exc}") from exc
 
         usage = data.get("usage")
         if not isinstance(usage, dict):
             usage = {}
+
+        if finish_reason == "length":
+            logger.warning(
+                "LLM response truncated (finish_reason=length) model=%s output_tokens=%s max_tokens=%s",
+                self.model, usage.get("completion_tokens"), self.max_tokens,
+            )
 
         result = LLMResult(
             text=text or "",
@@ -150,6 +163,10 @@ class OpenAICompatLLM(LLMInterface):
             ],
             "temperature": self.temperature,
         }
+        if self.max_tokens is not None:
+            payload["max_tokens"] = self.max_tokens
+        if self.reasoning_effort is not None:
+            payload["reasoning_effort"] = self.reasoning_effort
 
         last_error: str | None = None
         for attempt in range(self.max_retries + 1):

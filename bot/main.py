@@ -39,7 +39,7 @@ from .fractional import (
     is_sub_one_qty,
 )
 from .news import NewsClient
-from .prompt import build_prompt, parse_proposals
+from .prompt import build_prompt, format_time_block, parse_proposals
 from .risk import Proposal, AccountSnapshot, MarketSnapshot, validate, _open_risk
 from .store import Store
 from .llm import get_llm
@@ -119,6 +119,12 @@ class TradingBot:
         last_llm_err: Exception | None = None
         for provider in llm_cfg["providers"]:
             try:
+                extra_kwargs: dict[str, object] = {}
+                if provider["provider"] == "openai_compat":
+                    if provider.get("max_tokens") is not None:
+                        extra_kwargs["max_tokens"] = provider["max_tokens"]
+                    if provider.get("reasoning_effort") is not None:
+                        extra_kwargs["reasoning_effort"] = provider["reasoning_effort"]
                 client = get_llm(
                     provider["provider"],
                     base_url=provider["base_url"],
@@ -129,6 +135,7 @@ class TradingBot:
                     input_cost_per_mtok=llm_cfg.get("input_cost_per_mtok", 0.0),
                     output_cost_per_mtok=llm_cfg.get("output_cost_per_mtok", 0.0),
                     monthly_budget_usd=llm_cfg.get("monthly_budget_usd", 0.0),
+                    **extra_kwargs,
                 )
                 self.llms.append((provider, client))
             except Exception as exc:
@@ -979,7 +986,6 @@ class TradingBot:
             proposals=stats["proposals"],
             approvals=stats["approvals"],
             rejections=stats["rejections"],
-            top_rejection_reasons=stats["top_rejection_reasons"],
         )
         if sent:
             self.store.set_state("last_summary_date", today_str)
@@ -1421,6 +1427,15 @@ class TradingBot:
         
         holdings_block = "\n".join(risk_budget_lines)
 
+        cal = self.broker.get_market_calendar()
+        time_block = format_time_block(
+            datetime.now(ET),
+            is_early_close=cal.is_early_close,
+            close_time=cal.close_time,
+            early_close_reason=cal.early_close_reason,
+            calendar_error=cal.error,
+        )
+
         prompt_text = build_prompt(
             system_prompt=(
                 "You are a research analyst for a long-only trading bot. "
@@ -1433,6 +1448,7 @@ class TradingBot:
             news_block=news_block,
             watchlist=prompt_tickers,
             risk=self.cfg.get("risk", {}),
+            time_block=time_block,
         )
 
         logger.debug("Cycle %d: Prompt length=%d chars, tickers=%s", cycle_id, len(prompt_text), prompt_tickers)

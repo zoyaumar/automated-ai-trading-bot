@@ -254,17 +254,13 @@ class TelegramClient:
 
     def send_daily_summary(self, equity: float, day_pnl: float,
                            positions: list[str], proposals: int,
-                           approvals: int, rejections: int,
-                           top_rejection_reasons: list[str]) -> bool:
+                           approvals: int, rejections: int) -> bool:
         lines = [
             "<b>Daily Summary</b>",
             f"Equity: <code>${_e(f'{equity:,.2f}')}</code>\nDay P&amp;L: <code>{_e(_fmt_signed_money(day_pnl))}</code>",
             f"Open positions: {_e(', '.join(positions)) if positions else 'none'}",
             f"Proposals: {proposals}, Approved: {approvals}, Rejected: {rejections}",
         ]
-        if top_rejection_reasons:
-            lines.append("<b>Top rejection reasons:</b>")
-            lines.extend(f"• {_e(_truncate(r, 300))}" for r in top_rejection_reasons[:5])
         return self.send_message("\n".join(lines))
 
     # --- heartbeat (delegated to HeartbeatMonitor) ---
